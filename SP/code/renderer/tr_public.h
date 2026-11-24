@@ -31,7 +31,11 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "tr_types.h"
 
-#define REF_API_VERSION     8
+#define REF_API_VERSION     9
+
+// touch-UI overlay layout (renderergles3/tr_touchui.h); declared at file
+// scope so the Aurora_SetTouchOverlay prototype below names the same type
+struct auroraTouchOverlay_s;
 
 //
 // these are the functions exported by the refresh module
@@ -115,6 +119,17 @@ typedef struct {
 	qboolean ( *GetEntityToken )( char *buffer, int size );
 
 	void (*TakeVideoFrame)( int h, int w, byte* captureBuffer, byte *encodeBuffer, qboolean motionJpeg );
+
+#ifdef AURORA
+	// Port stage "Тач-UI (виртуальный геймпад)" (gameport/docs/touch_ui.md):
+	// the client (code/sdl/sdl_touchui.c) calls this once a frame with the
+	// current overlay layout (renderergles3/tr_touchui.h) - NULL or an
+	// overlay with numButtons==0 and stick==0 means "draw nothing". Only
+	// the gles3 module implements it (renderergles3/gles3_touchui.c);
+	// opengl1 leaves it NULL (GetRefAPI memsets `re` first), and the client
+	// guards every call with `if (re.Aurora_SetTouchOverlay)`.
+	void ( *Aurora_SetTouchOverlay )( const struct auroraTouchOverlay_s *overlay );
+#endif
 } refexport_t;
 
 //

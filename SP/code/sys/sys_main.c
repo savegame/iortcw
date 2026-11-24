@@ -42,6 +42,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #endif
 
 #include "sys_local.h"
+#if defined( AURORA ) && !defined( DEDICATED )
+// Port stage "Лаунчер (imgui)" (gameport/docs/imgui_launcher.md)
+#include "../launcher/launcher.h"
+#endif
+
 #include "sys_loadlib.h"
 
 #include "../qcommon/q_shared.h"
@@ -544,11 +549,26 @@ void *Sys_LoadDll(const char *name, qboolean useSystemLib)
 
 		if(!dllhandle)
 		{
+			const char *libPathCvar = Cvar_VariableString("fs_libpath");
+
+			if(*libPathCvar && FS_FilenameCompare(topDir, libPathCvar))
+			{
+				len = Com_sprintf(libPath, sizeof(libPath), "%s%c%s", libPathCvar, PATH_SEP, name);
+				if(len < sizeof(libPath))
+				{
+					Com_Printf("Trying to load \"%s\" from \"%s\"...\n", name, libPathCvar);
+					dllhandle = Sys_LoadLibrary(libPath);
+				}
+			}
+		}
+
+		if(!dllhandle)
+		{
 			const char *basePath = Cvar_VariableString("fs_basepath");
-			
+
 			if(!basePath || !*basePath)
 				basePath = ".";
-			
+
 			if(FS_FilenameCompare(topDir, basePath))
 			{
 				len = Com_sprintf(libPath, sizeof(libPath), "%s%c%s", basePath, PATH_SEP, name);
@@ -562,7 +582,22 @@ void *Sys_LoadDll(const char *name, qboolean useSystemLib)
 					Com_Printf("Skipping trying to load \"%s\" from \"%s\", file name is too long.\n", name, basePath);
 				}
 			}
-			
+
+#ifdef AURORA
+			if(!dllhandle)
+			{
+				// The RPM ships the renderer module next to the bundled
+				// SDL2 under /usr/share/<org>.<app>/lib, while the
+				// binary itself lives in /usr/bin
+				len = Com_sprintf(libPath, sizeof(libPath), "%s%c%s", "/usr/share/" AURORA_ORG "." AURORA_APP "/lib", PATH_SEP, name);
+				if(len < sizeof(libPath))
+				{
+					Com_Printf("Trying to load \"%s\" from \"%s\"...\n", name, "/usr/share/" AURORA_ORG "." AURORA_APP "/lib");
+					dllhandle = Sys_LoadLibrary(libPath);
+				}
+			}
+#endif
+
 			if(!dllhandle)
 				Com_Printf("Loading \"%s\" failed\n", name);
 		}
@@ -691,6 +726,12 @@ int main( int argc, char **argv )
 	int   i;
 	char  commandLine[ MAX_STRING_CHARS ] = { 0 };
 
+#ifdef AURORA
+	// AuroraOS: route game audio to the "game" volume channel; must be set
+	// before any SDL/ALSA/PulseAudio initialization
+	setenv( "PULSE_PROP_media.role", "x-maemo", 1 );
+#endif
+
 #ifndef DEDICATED
 	// SDL version check
 
@@ -734,6 +775,18 @@ int main( int argc, char **argv )
 	Sys_SetBinaryPath( Sys_Dirname( argv[ 0 ] ) );
 	Sys_SetDefaultInstallPath( DEFAULT_BASEDIR );
 
+#if defined( AURORA ) && !defined( DEDICATED )
+	// Port stage "Лаунчер (imgui)" (gameport/docs/imgui_launcher.md): the
+	// proprietary game resources are not shipped in the package - ask the
+	// user where they installed the game before the engine does anything
+	// else. The launcher creates the SDL window + GLES3 context itself and
+	// keeps them alive across the hand-off (AuroraOS' compositor kills the
+	// process if its window disappears even for a frame); sdl_glimp.c's
+	// GLimp_SetMode adopts them via Launcher_GetWindow()/GetGLContext().
+	if( Launcher_Run() == LAUNCHER_QUIT )
+		return 0;
+#endif
+
 	// Concatenate the command line for passing to Com_Init
 	for( i = 1; i < argc; i++ )
 	{
@@ -748,6 +801,60 @@ int main( int argc, char **argv )
 
 		Q_strcat( commandLine, sizeof( commandLine ), " " );
 	}
+
+#if defined( AURORA ) && !defined( DEDICATED )
+	// Hand the launcher's picks to the engine as "+set" tokens AHEAD of the
+	// real command line (an explicit override on the real argv wins, being
+	// set later). fs_basepath is CVAR_INIT - only settable from the command
+	// line before Com_Init; env vars would be too late. r_fboScale is the
+	// FBO module's content scale cvar (renderergles3/gles3_post.c).
+	{
+		const char *resdir = Launcher_GetResourceDir();
+		if( resdir && *resdir )
+		{
+			char launcherArgs[ MAX_STRING_CHARS ];
+			char merged[ MAX_STRING_CHARS ];
+
+			Com_sprintf( launcherArgs, sizeof( launcherArgs ),
+				"+set fs_basepath \"%s\" +set r_fboScale %.3f ",
+				resdir, Launcher_GetFboScale() );
+
+			// engine parameters from the Settings table: lines of
+			// "name value" become "+set name value" tokens
+			{
+				const char *params = Launcher_GetEngineParams();
+				const char *line = params;
+
+				while( line && *line )
+				{
+					const char *eol = strchr( line, '\n' );
+					size_t len = eol ? (size_t)( eol - line ) : strlen( line );
+					char entry[128];
+					char key[64], value[64];
+
+					if( len >= sizeof( entry ) )
+						len = sizeof( entry ) - 1;
+					Q_strncpyz( entry, line, len + 1 );
+
+					if( sscanf( entry, "%63s %63s", key, value ) == 2 )
+					{
+						Q_strcat( launcherArgs, sizeof( launcherArgs ), "+set " );
+						Q_strcat( launcherArgs, sizeof( launcherArgs ), key );
+						Q_strcat( launcherArgs, sizeof( launcherArgs ), " " );
+						Q_strcat( launcherArgs, sizeof( launcherArgs ), value );
+						Q_strcat( launcherArgs, sizeof( launcherArgs ), " " );
+					}
+
+					line = eol ? eol + 1 : NULL;
+				}
+			}
+
+			Q_strncpyz( merged, launcherArgs, sizeof( merged ) );
+			Q_strcat( merged, sizeof( merged ), commandLine );
+			Q_strncpyz( commandLine, merged, sizeof( commandLine ) );
+		}
+	}
+#endif
 
 	CON_Init( );
 	Com_Init( commandLine );

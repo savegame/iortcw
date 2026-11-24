@@ -29,6 +29,9 @@ If you have questions concerning this license or the applicable additional terms
 // cl.input.c  -- builds an intended movement command to send to the server
 
 #include "client.h"
+#ifdef AURORA
+#include "../sdl/sdl_touchui.h"
+#endif
 
 unsigned frame_msec;
 int old_com_frameTime;
@@ -633,6 +636,39 @@ void CL_FinishMove( usercmd_t *cmd ) {
 CL_CreateCmd
 =================
 */
+#ifdef AURORA
+/*
+=================
+CL_AuroraTouchMove
+
+Adds continuous virtual-stick movement on top of whatever
+CL_KeyMove/CL_MouseMove/CL_JoystickMove already produced this frame - the
+touch-UI's left-half stick (sdl/sdl_touchui.c) is the same kind of analog
+move source as the gamepad's stick: Aurora_TouchUI_GetMove() hands back
+-127..127, already dead-zone-rescaled and curve-shaped. Added (ClampChar),
+not overwritten, so it composes with keyboard/gamepad input used at the
+same time.
+=================
+*/
+static void CL_AuroraTouchMove( usercmd_t *cmd ) {
+	int forward, right;
+	qboolean walking;
+
+	if ( !Aurora_TouchUI_GetMove( &forward, &right, &walking ) ) {
+		return;
+	}
+
+	cmd->forwardmove = ClampChar( cmd->forwardmove + forward );
+	cmd->rightmove = ClampChar( cmd->rightmove + right );
+
+	if ( walking ) {
+		cmd->buttons |= BUTTON_WALKING;
+	} else {
+		cmd->buttons &= ~BUTTON_WALKING;
+	}
+}
+#endif
+
 usercmd_t CL_CreateCmd( void ) {
 	usercmd_t cmd;
 	vec3_t oldAngles;
@@ -655,6 +691,11 @@ usercmd_t CL_CreateCmd( void ) {
 
 	// get basic movement from joystick
 	CL_JoystickMove( &cmd );
+
+#ifdef AURORA
+	// continuous movement from the touch-UI's virtual stick (sdl_touchui.c)
+	CL_AuroraTouchMove( &cmd );
+#endif
 
 	// check to make sure the angles haven't wrapped
 	if ( cl.viewangles[PITCH] - oldAngles[PITCH] > 90 ) {

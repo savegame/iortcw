@@ -70,7 +70,14 @@ char *Sys_DefaultHomePath(void)
 
 	if( !*homePath && com_homepath != NULL )
 	{
-#ifdef __APPLE__
+#ifdef AURORA
+		// AuroraOS sandbox: always $HOME/.local/share/<org>/<app>
+		if( ( p1 = getenv( "HOME" ) ) != NULL )
+		{
+			Com_sprintf(homePath, sizeof(homePath), "%s%c%s%c%s%c%s", p1, PATH_SEP,
+				".local/share", PATH_SEP, AURORA_ORG, PATH_SEP, AURORA_APP);
+		}
+#elif defined( __APPLE__ )
 		if( ( p1 = getenv( "HOME" ) ) != NULL )
 		{
 			Com_sprintf(homePath, sizeof(homePath), "%s%c", p1, PATH_SEP);

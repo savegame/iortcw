@@ -201,6 +201,10 @@ ifndef USE_VOIP
 USE_VOIP=1
 endif
 
+ifndef AURORA
+AURORA=0
+endif
+
 ifndef USE_FREETYPE
 USE_FREETYPE=1
 endif
@@ -265,17 +269,28 @@ ifndef USE_AUTHORIZE_SERVER
 USE_AUTHORIZE_SERVER=0
 endif
 
+# AURORA=1 gets its own build tree so its objects never mix with the
+# desktop build (no flag tracking in these rules)
+ifeq ($(AURORA),1)
+  BUILD_FLAVOR=-aurora
+else
+  BUILD_FLAVOR=
+endif
+
 
 #############################################################################
 
-BD=$(BUILD_DIR)/debug-$(PLATFORM)-$(ARCH)
-BR=$(BUILD_DIR)/release-$(PLATFORM)-$(ARCH)
+BD=$(BUILD_DIR)/debug-$(PLATFORM)-$(ARCH)$(BUILD_FLAVOR)
+BR=$(BUILD_DIR)/release-$(PLATFORM)-$(ARCH)$(BUILD_FLAVOR)
 CDIR=$(MOUNT_DIR)/client
 SDIR=$(MOUNT_DIR)/server
 RDIR=$(MOUNT_DIR)/renderer
 R2DIR=$(MOUNT_DIR)/rend2
+RG3DIR=$(MOUNT_DIR)/renderergles3
 CMDIR=$(MOUNT_DIR)/qcommon
 SDLDIR=$(MOUNT_DIR)/sdl
+LAUNCHERDIR=$(MOUNT_DIR)/launcher
+IMGUIDIR=$(MOUNT_DIR)/imgui
 ASMDIR=$(MOUNT_DIR)/asm
 SYSDIR=$(MOUNT_DIR)/sys
 GDIR=$(MOUNT_DIR)/game
@@ -409,6 +424,9 @@ ifneq (,$(findstring "$(PLATFORM)", "linux" "gnu_kfreebsd" "kfreebsd-gnu" "gnu")
 
   THREAD_LIBS=-lpthread
   LIBS=-ldl -lm
+
+  GLES3_CFLAGS := $(shell pkg-config --cflags glesv2 egl)
+  GLES3_LIBS   := $(shell pkg-config --libs glesv2 egl)
 
   ifeq ($(USE_LOCAL_HEADERS),1)
     CLIENT_CFLAGS += -I$(SDLHDIR)/include
@@ -1114,6 +1132,7 @@ ifneq ($(BUILD_CLIENT),0)
     ifneq ($(BUILD_RENDERER_REND2), 0)
       TARGETS += $(B)/renderer_sp_rend2_$(SHLIBNAME)
     endif
+    TARGETS += $(B)/renderer_sp_gles3_$(SHLIBNAME)
   else
     TARGETS += $(B)/$(CLIENTBIN)$(FULLBINEXT)
     ifneq ($(BUILD_RENDERER_REND2), 0)
@@ -1208,6 +1227,25 @@ ifeq ($(NEED_OGG),1)
   endif
   CLIENT_CFLAGS += $(OGG_CFLAGS)
   CLIENT_LIBS += $(OGG_LIBS)
+endif
+
+ifeq ($(AURORA),1)
+  # AuroraOS packaging: sandbox home path, pulse media role, bundled
+  # module/data search paths under /usr/share/<org>.<app>
+  BASE_CFLAGS += -DAURORA -DAURORA_ORG=\\\"ru.sashikknox\\\" -DAURORA_APP=\\\"rtcw\\\"
+  # orientation handling calls wl_surface_set_buffer_transform directly
+  CLIENT_LIBS += -lwayland-client
+  # ImGui launcher (docs/imgui_launcher.md): C++ objects + GLES3 backend
+  LAUNCHER_CFLAGS = -DIMGUI_IMPL_OPENGL_ES3 -I$(IMGUIDIR) -I$(IMGUIDIR)/backends -I$(LAUNCHERDIR) $(GLES3_CFLAGS)
+  CLIENT_LIBS += $(GLES3_LIBS)
+  # the dlopen'd renderer modules call Launcher_* (window handoff) and
+  # resolve them from the executable's dynamic symbol table
+  CLIENT_LDFLAGS += -Wl,--export-dynamic
+  # MCE keepalive module uses GLib/GDBus on the system bus
+  MCE_CFLAGS := $(shell $(PKG_CONFIG) --silence-errors --cflags glib-2.0 gio-2.0)
+  MCE_LIBS   := $(shell $(PKG_CONFIG) --silence-errors --libs glib-2.0 gio-2.0)
+  CLIENT_CFLAGS += $(MCE_CFLAGS)
+  CLIENT_LIBS += $(MCE_LIBS)
 endif
 
 ifeq ($(USE_RENDERER_DLOPEN),1)
@@ -1328,6 +1366,16 @@ $(echo_cmd) "REF_CC $<"
 $(Q)$(CC) $(SHLIBCFLAGS) $(CFLAGS) $(CLIENT_CFLAGS) $(OPTIMIZE) -o $@ -c $<
 endef
 
+define DO_REF_GLES3_CC
+$(echo_cmd) "REF_CC $<"
+$(Q)$(CC) $(SHLIBCFLAGS) $(CFLAGS) $(CLIENT_CFLAGS) $(GLES3_CFLAGS) -DUSE_GLES3 -UUSE_BLOOM $(OPTIMIZE) -o $@ -c $<
+endef
+
+define DO_REF_GLES3_CXX
+$(echo_cmd) "REF_CXX $<"
+$(Q)$(CXX) $(SHLIBCFLAGS) $(CFLAGS) $(CLIENT_CFLAGS) $(LAUNCHER_CFLAGS) -DUSE_GLES3 -UUSE_BLOOM $(OPTIMIZE) -o $@ -c $<
+endef
+
 define DO_REF_CC_ALTIVEC
 $(echo_cmd) "REF_CC $<"
 $(Q)$(CC) $(SHLIBCFLAGS) $(CFLAGS) $(CLIENT_CFLAGS) $(OPTIMIZE) $(ALTIVEC_CFLAGS) -o $@ -c $<
@@ -1390,6 +1438,11 @@ endef
 define DO_SPLINE_CXX
 $(echo_cmd) "SPLINE_CXX $<"
 $(Q)$(CXX) $(NOTSHLIBCFLAGS) $(CFLAGS) $(CLIENT_CFLAGS) $(OPTIMIZE) -o $@ -c $<
+endef
+
+define DO_LAUNCHER_CXX
+$(echo_cmd) "LAUNCHER_CXX $<"
+$(Q)$(CXX) $(NOTSHLIBCFLAGS) $(CFLAGS) $(CLIENT_CFLAGS) $(LAUNCHER_CFLAGS) $(OPTIMIZE) -o $@ -c $<
 endef
 
 #############################################################################
@@ -1538,6 +1591,7 @@ makedirs:
 	@$(MKDIR) $(B)/renderer
 	@$(MKDIR) $(B)/rend2
 	@$(MKDIR) $(B)/rend2/glsl
+	@$(MKDIR) $(B)/renderergles3
 	@$(MKDIR) $(B)/ded
 	@$(MKDIR) $(B)/$(BASEGAME)/cgame
 	@$(MKDIR) $(B)/$(BASEGAME)/game
@@ -1921,6 +1975,24 @@ Q3R2STRINGOBJ = \
   $(B)/rend2/glsl/texturecolor_vp.o \
   $(B)/rend2/glsl/tonemap_fp.o \
   $(B)/rend2/glsl/tonemap_vp.o
+# MCE display-blanking inhibit (AuroraOS only)
+ifeq ($(AURORA),1)
+  Q3OBJ += $(B)/client/mce_keepalive.o
+  Q3OBJ += $(B)/client/sdl_touchui.o
+endif
+
+# ImGui launcher (AuroraOS only; docs/imgui_launcher.md)
+ifeq ($(AURORA),1)
+  Q3OBJ += \
+    $(B)/client/launcher.o \
+    $(B)/client/theme.o \
+    $(B)/client/imgui.o \
+    $(B)/client/imgui_draw.o \
+    $(B)/client/imgui_tables.o \
+    $(B)/client/imgui_widgets.o \
+    $(B)/client/imgui_impl_sdl2.o \
+    $(B)/client/imgui_impl_opengl3.o
+endif
 
 Q3ROBJ = \
   $(B)/renderer/tr_altivec.o \
@@ -1974,6 +2046,63 @@ ifneq ($(USE_RENDERER_DLOPEN), 0)
     $(B)/renderer/puff.o \
     $(B)/renderer/q_math.o \
     $(B)/renderer/tr_subs.o
+endif
+
+# GLES3 renderer module: same frontend as Q3ROBJ minus the FBO/ARB/extension
+# units (their role is filled by the gles3_* shader backend), compiled with
+# -DUSE_GLES3 so sdl_glimp.c requests an OpenGL ES 3.0 context.
+Q3RGLESOBJ = \
+  $(B)/renderergles3/tr_animation.o \
+  $(B)/renderergles3/tr_backend.o \
+  $(B)/renderergles3/tr_bsp.o \
+  $(B)/renderergles3/tr_cmds.o \
+  $(B)/renderergles3/tr_cmesh.o \
+  $(B)/renderergles3/tr_curve.o \
+  $(B)/renderergles3/tr_flares.o \
+  $(B)/renderergles3/tr_font.o \
+  $(B)/renderergles3/tr_image.o \
+  $(B)/renderergles3/tr_image_bmp.o \
+  $(B)/renderergles3/tr_image_jpg.o \
+  $(B)/renderergles3/tr_image_pcx.o \
+  $(B)/renderergles3/tr_image_png.o \
+  $(B)/renderergles3/tr_image_tga.o \
+  $(B)/renderergles3/tr_init.o \
+  $(B)/renderergles3/tr_light.o \
+  $(B)/renderergles3/tr_main.o \
+  $(B)/renderergles3/tr_marks.o \
+  $(B)/renderergles3/tr_mesh.o \
+  $(B)/renderergles3/tr_model.o \
+  $(B)/renderergles3/tr_model_iqm.o \
+  $(B)/renderergles3/tr_noise.o \
+  $(B)/renderergles3/tr_scene.o \
+  $(B)/renderergles3/tr_shade.o \
+  $(B)/renderergles3/tr_shade_calc.o \
+  $(B)/renderergles3/tr_shader.o \
+  $(B)/renderergles3/tr_shadows.o \
+  $(B)/renderergles3/tr_sky.o \
+  $(B)/renderergles3/tr_surface.o \
+  $(B)/renderergles3/tr_world.o \
+  $(B)/renderergles3/gles3_shader.o \
+  $(B)/renderergles3/gles3_draw.o \
+  $(B)/renderergles3/gles3_post.o \
+  $(B)/renderergles3/sdl_gamma.o \
+  $(B)/renderergles3/sdl_glimp.o \
+  $(B)/renderergles3/q_shared.o \
+  $(B)/renderergles3/puff.o \
+  $(B)/renderergles3/q_math.o \
+  $(B)/renderergles3/tr_subs.o
+
+ifeq ($(AURORA),1)
+  # touch-UI overlay: client-logic in the client, rendering in the module
+  # (private ImGui context; the module links C++ so it links via CXX)
+  Q3RGLESOBJ += \
+    $(B)/renderergles3/gles3_touchui.o \
+    $(B)/renderergles3/gles3_touchui_draw.o \
+    $(B)/renderergles3/imgui.o \
+    $(B)/renderergles3/imgui_draw.o \
+    $(B)/renderergles3/imgui_tables.o \
+    $(B)/renderergles3/imgui_widgets.o \
+    $(B)/renderergles3/imgui_impl_opengl3.o
 endif
 
 ifneq ($(USE_INTERNAL_JPEG),0)
@@ -2336,6 +2465,17 @@ $(B)/renderer_sp_rend2_$(SHLIBNAME): $(Q3R2OBJ) $(Q3R2STRINGOBJ) $(JPGOBJ) $(FTO
 	$(echo_cmd) "LD $@"
 	$(Q)$(CC) $(CFLAGS) $(SHLIBLDFLAGS) -o $@ $(Q3R2OBJ) $(Q3R2STRINGOBJ) $(JPGOBJ) $(FTOBJ) \
 		$(THREAD_LIBS) $(LIBSDLMAIN) $(RENDERER_LIBS) $(LIBS)
+ifeq ($(AURORA),1)
+  RGLES3_LD=$(CXX)
+else
+  RGLES3_LD=$(CC)
+endif
+
+$(B)/renderer_sp_gles3_$(SHLIBNAME): $(Q3RGLESOBJ) $(JPGOBJ) $(FTOBJ)
+	$(echo_cmd) "LD $@"
+	$(Q)$(RGLES3_LD) $(CFLAGS) $(SHLIBLDFLAGS) -o $@ $(Q3RGLESOBJ) $(JPGOBJ) $(FTOBJ) \
+		$(THREAD_LIBS) $(LIBSDLMAIN) $(RENDERER_LIBS) $(GLES3_LIBS) $(LIBS)
+
 else
 $(B)/$(CLIENTBIN)$(FULLBINEXT): $(Q3OBJ) $(Q3ROBJ) $(JPGOBJ) $(FTOBJ) $(LIBSDLMAIN)
 	$(echo_cmd) "LD $@"
@@ -2728,6 +2868,21 @@ $(B)/client/win_resource.o: $(SYSDIR)/win_resource.rc $(SYSDIR)/win_manifest.xml
 $(B)/splines/%.o: $(SPLDIR)/%.cpp
 	$(DO_SPLINE_CXX)
 
+$(B)/client/launcher.o: $(LAUNCHERDIR)/launcher.cpp
+	$(DO_LAUNCHER_CXX)
+
+$(B)/client/theme.o: $(LAUNCHERDIR)/theme.cpp
+	$(DO_LAUNCHER_CXX)
+
+$(B)/client/imgui.o: $(IMGUIDIR)/imgui.cpp
+	$(DO_LAUNCHER_CXX)
+
+$(B)/client/imgui_%.o: $(IMGUIDIR)/imgui_%.cpp
+	$(DO_LAUNCHER_CXX)
+
+$(B)/client/imgui_impl_%.o: $(IMGUIDIR)/backends/imgui_impl_%.cpp
+	$(DO_LAUNCHER_CXX)
+
 $(B)/renderer/%.o: $(CMDIR)/%.c
 	$(DO_REF_CC)
 
@@ -2751,6 +2906,26 @@ $(B)/rend2/glsl/%.o: $(B)/rend2/glsl/%.c
 	
 $(B)/rend2/%.o: $(R2DIR)/%.c
 	$(DO_REF_CC)
+$(B)/renderergles3/%.o: $(CMDIR)/%.c
+	$(DO_REF_GLES3_CC)
+
+$(B)/renderergles3/%.o: $(SDLDIR)/%.c
+	$(DO_REF_GLES3_CC)
+
+$(B)/renderergles3/%.o: $(RG3DIR)/%.c
+	$(DO_REF_GLES3_CC)
+
+$(B)/renderergles3/gles3_touchui_draw.o: $(RG3DIR)/gles3_touchui_draw.cpp
+	$(DO_REF_GLES3_CXX)
+
+$(B)/renderergles3/imgui.o: $(IMGUIDIR)/imgui.cpp
+	$(DO_REF_GLES3_CXX)
+
+$(B)/renderergles3/imgui_%.o: $(IMGUIDIR)/imgui_%.cpp
+	$(DO_REF_GLES3_CXX)
+
+$(B)/renderergles3/imgui_impl_%.o: $(IMGUIDIR)/backends/imgui_impl_%.cpp
+	$(DO_REF_GLES3_CXX)
 
 $(B)/renderer/%.o: $(FTDIR)/src/autofit/%.c
 	$(DO_REF_CC)

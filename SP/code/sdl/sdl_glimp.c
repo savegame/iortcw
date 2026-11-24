@@ -35,6 +35,16 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../sys/sys_local.h"
 #include "sdl_icon.h"
 
+#ifdef USE_GLES3
+// the FBO module's single window-size writer (renderergles3/gles3_post.c)
+extern void gles3_FBO_SetWindowSize( int width, int height );
+#endif
+
+#if defined( AURORA )
+// Port stage "Лаунчер (imgui)": adopt the launcher's window/GL context
+#include "../launcher/launcher.h"
+#endif
+
 #ifdef USE_OPENGLES
 #ifdef USE_LOCAL_HEADERS
 #	include "EGL/egl.h"
@@ -89,6 +99,7 @@ QGL_3_0_PROCS;
 QGL_ARB_occlusion_query_PROCS;
 QGL_ARB_framebuffer_object_PROCS;
 QGL_ARB_vertex_array_object_PROCS;
+QGL_ARB_vertex_fragment_program_PROCS;
 QGL_EXT_direct_state_access_PROCS;
 #undef GLE
 
@@ -100,6 +111,21 @@ GLimp_Shutdown
 void GLimp_Shutdown( void )
 {
 	ri.IN_Shutdown();
+
+#if defined( AURORA )
+	// AuroraOS: the compositor kills the process if its window disappears
+	// even for a frame, so a vid_restart (first-run "recommended settings",
+	// menu video options) must never destroy it. Hand the window + context
+	// back to the launcher (it lives in the executable and survives this
+	// module's unload); the next GLimp_SetMode adopts them again.
+	if( SDL_window )
+	{
+		Launcher_ReturnOwnership( SDL_window, SDL_glContext );
+		SDL_window = NULL;
+		SDL_glContext = NULL;
+		return;
+	}
+#endif
 
 	SDL_QuitSubSystem( SDL_INIT_VIDEO );
 }
@@ -114,6 +140,20 @@ Minimize the game so that user is back at the desktop
 void GLimp_Minimize( void )
 {
 	SDL_MinimizeWindow( SDL_window );
+}
+
+/*
+===============
+GLimp_IsMinimized
+
+Live OS/SDL window state, unlike the com_minimized cvar which lags a frame
+behind the actual transition (only updated once the SDL event is dequeued).
+Used to guard GL calls that must not run against a 0-sized/hidden window.
+===============
+*/
+qboolean GLimp_IsMinimized( void )
+{
+	return ( SDL_GetWindowFlags( SDL_window ) & SDL_WINDOW_MINIMIZED ) != 0;
 }
 
 
@@ -155,6 +195,57 @@ static int GLimp_CompareModes( const void *a, const void *b )
 
 /*
 ===============
+GLimp_SetFullscreenMode
+
+Exclusive fullscreen on SDL2: pick the exact display mode and switch.
+===============
+*/
+static qboolean GLimp_SetFullscreenMode( SDL_Window *window, int display, int width, int height )
+{
+	int i, numModes;
+	SDL_DisplayMode mode;
+	qboolean found = qfalse;
+
+	numModes = SDL_GetNumDisplayModes( display );
+	for ( i = 0; i < numModes; i++ )
+	{
+		if( SDL_GetDisplayMode( display, i, &mode ) < 0 )
+			continue;
+
+		if( mode.w == width && mode.h == height )
+		{
+			found = qtrue;
+			break;
+		}
+	}
+
+	if( !found )
+	{
+		ri.Printf( PRINT_DEVELOPER, "No exclusive fullscreen mode found for %dx%d\n", width, height );
+		return qfalse;
+	}
+
+	mode.refresh_rate = glConfig.displayFrequency = ri.Cvar_VariableIntegerValue( "r_displayRefresh" );
+	mode.driverdata = NULL;
+
+	if( SDL_SetWindowDisplayMode( window, &mode ) < 0 )
+	{
+		ri.Printf( PRINT_DEVELOPER, "SDL_SetWindowDisplayMode %dx%d failed: %s\n", width, height, SDL_GetError() );
+		return qfalse;
+	}
+
+	if( SDL_SetWindowFullscreen( window, SDL_WINDOW_FULLSCREEN ) < 0 )
+	{
+		ri.Printf( PRINT_DEVELOPER, "SDL_SetWindowFullscreen failed: %s\n", SDL_GetError() );
+		return qfalse;
+	}
+
+	return qtrue;
+}
+
+
+/*
+===============
 GLimp_DetectAvailableModes
 ===============
 */
@@ -175,10 +266,16 @@ static void GLimp_DetectAvailableModes(void)
 	}
 	numSDLModes = SDL_GetNumDisplayModes( display );
 
-	if( SDL_GetWindowDisplayMode( SDL_window, &windowMode ) < 0 || numSDLModes <= 0 )
+	if( numSDLModes <= 0 )
 	{
-		ri.Printf( PRINT_WARNING, "Couldn't get window display mode, no resolutions detected: %s\n", SDL_GetError() );
+		ri.Printf( PRINT_WARNING, "No fullscreen display modes detected: %s\n", SDL_GetError() );
 		return;
+	}
+
+	if( SDL_GetDesktopDisplayMode( display, &windowMode ) < 0 )
+	{
+		ri.Printf( PRINT_WARNING, "Couldn't get desktop display mode: %s\n", SDL_GetError() );
+		Com_Memset( &windowMode, 0, sizeof( windowMode ) );
 	}
 
 	modes = SDL_calloc( (size_t)numSDLModes, sizeof( SDL_Rect ) );
@@ -201,7 +298,7 @@ static void GLimp_DetectAvailableModes(void)
 			return;
 		}
 
-		if( windowMode.format != mode.format )
+		if( windowMode.format && windowMode.format != mode.format )
 			continue;
 
 		// SDL can give the same resolution with different refresh rates.
@@ -342,6 +439,19 @@ static qboolean GLimp_GetProcAddresses( qboolean fixedFunction ) {
 	}
 
 	if ( fixedFunction ) {
+#ifdef USE_GLES3
+		if ( qglesMajorVersion >= 3 ) {
+			// The GLES3 renderer module calls GLES 3.x entry points
+			// directly (libGLESv2); GLimp only needs this housekeeping
+			// subset for its own clear/extension queries.
+			GLE(void, ClearColor, GLclampf red, GLclampf green, GLclampf blue, GLclampf alpha)
+			GLE(void, Clear, GLbitfield mask)
+			GLE(GLenum, GetError, void)
+			GLE(void, GetIntegerv, GLenum pname, GLint *params)
+			GLE(const GLubyte *, GetStringi, GLenum name, GLuint index)
+			return success;
+		}
+#endif
 		if ( QGL_VERSION_ATLEAST( 1, 1 ) ) {
 			QGL_1_1_PROCS;
 			QGL_1_1_FIXED_FUNCTION_PROCS;
@@ -429,6 +539,7 @@ static void GLimp_ClearProcAddresses( void ) {
 	QGL_ARB_occlusion_query_PROCS;
 	QGL_ARB_framebuffer_object_PROCS;
 	QGL_ARB_vertex_array_object_PROCS;
+	QGL_ARB_vertex_fragment_program_PROCS;
 	QGL_EXT_direct_state_access_PROCS;
 
 	qglActiveTextureARB = NULL;
@@ -479,13 +590,14 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 			);
 #endif
 
-	// If a window exists, note its display index
+	// If a window exists, use its display. Otherwise use the primary display.
 	if( SDL_window != NULL )
 	{
 		display = SDL_GetWindowDisplayIndex( SDL_window );
 		if( display < 0 )
 		{
 			ri.Printf( PRINT_DEVELOPER, "SDL_GetWindowDisplayIndex() failed: %s\n", SDL_GetError() );
+			display = 0;
 		}
 	}
 
@@ -537,6 +649,81 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		y = ( desktopMode.h / 2 ) - ( glConfig.vidHeight / 2 );
 	}
 
+#if defined( AURORA )
+	// Adopt the launcher's window/context instead of creating our own:
+	// AuroraOS' compositor kills the process if its window disappears even
+	// for a single frame (gameport/docs/imgui_launcher.md). GLimp_Shutdown
+	// hands them back (Launcher_ReturnOwnership), so every vid_restart
+	// lands here again instead of creating a second window.
+	if( SDL_window == NULL && Launcher_GetWindow() != NULL )
+	{
+		int realColorBits[3];
+
+		SDL_window    = (SDL_Window *)Launcher_GetWindow();
+		SDL_glContext = (SDL_GLContext)Launcher_GetGLContext();
+		Launcher_ReleaseOwnership();
+
+		// the launcher's window is fullscreen; the engine's r_mode choice is
+		// ignored -- the FBO module owns the content size (stages 2/3)
+		SDL_GetWindowSize( SDL_window, &glConfig.vidWidth, &glConfig.vidHeight );
+		glConfig.windowAspect = (float)glConfig.vidWidth / (float)glConfig.vidHeight;
+		glConfig.isFullscreen = qtrue;
+
+		ri.Printf( PRINT_ALL, "GLimp_SetMode: adopted the launcher window %dx%d (fullscreen)\n",
+			glConfig.vidWidth, glConfig.vidHeight );
+
+#ifdef USE_GLES3
+		{
+			int dw = 0, dh = 0;
+			SDL_GL_GetDrawableSize( SDL_window, &dw, &dh );
+			if ( dw > 0 && dh > 0 && ( dw != glConfig.vidWidth || dh != glConfig.vidHeight ) )
+			{
+				ri.Printf( PRINT_ALL, "GLimp_SetMode: adopted drawable %dx%d differs from window %dx%d\n",
+					dw, dh, glConfig.vidWidth, glConfig.vidHeight );
+				glConfig.vidWidth = dw;
+				glConfig.vidHeight = dh;
+				glConfig.windowAspect = (float)dw / (float)dh;
+			}
+			gles3_FBO_SetWindowSize( dw > 0 ? dw : glConfig.vidWidth, dh > 0 ? dh : glConfig.vidHeight );
+		}
+#endif
+
+		if( SDL_GL_MakeCurrent( SDL_window, SDL_glContext ) < 0 )
+		{
+			ri.Printf( PRINT_ALL, "SDL_GL_MakeCurrent failed: %s\n", SDL_GetError() );
+		}
+
+		if( !GLimp_GetProcAddresses( fixedFunction ) )
+		{
+			ri.Printf( PRINT_ALL, "GLimp_GetProcAddresses() failed on the adopted context\n" );
+			return RSERR_UNKNOWN;
+		}
+
+		if( SDL_GL_SetSwapInterval( r_swapInterval->integer ) == -1 )
+		{
+			ri.Printf( PRINT_DEVELOPER, "SDL_GL_SetSwapInterval failed: %s\n", SDL_GetError() );
+		}
+
+		SDL_GL_GetAttribute( SDL_GL_RED_SIZE, &realColorBits[0] );
+		SDL_GL_GetAttribute( SDL_GL_GREEN_SIZE, &realColorBits[1] );
+		SDL_GL_GetAttribute( SDL_GL_BLUE_SIZE, &realColorBits[2] );
+		SDL_GL_GetAttribute( SDL_GL_DEPTH_SIZE, &glConfig.depthBits );
+		SDL_GL_GetAttribute( SDL_GL_STENCIL_SIZE, &glConfig.stencilBits );
+
+		glConfig.colorBits = realColorBits[0] + realColorBits[1] + realColorBits[2];
+
+		ri.Printf( PRINT_ALL, "Using %d color bits, %d depth, %d stencil display.\n",
+				glConfig.colorBits, glConfig.depthBits, glConfig.stencilBits );
+
+		GLimp_DetectAvailableModes();
+
+		glstring = (char *) qglGetString (GL_RENDERER);
+		ri.Printf( PRINT_ALL, "GL_RENDERER: %s\n", glstring );
+
+		return RSERR_OK;
+	}
+#endif
+
 	// Destroy existing state if it exists
 	if( SDL_glContext != NULL )
 	{
@@ -555,7 +742,6 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 
 	if( fullscreen )
 	{
-		flags |= SDL_WINDOW_FULLSCREEN;
 		glConfig.isFullscreen = qtrue;
 	}
 	else
@@ -577,6 +763,10 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 
 	stencilBits = r_stencilbits->value;
 	samples = r_ext_multisample->value;
+
+	if ( ri.Cvar_VariableIntegerValue( "r_fbo" ) ) {
+		samples = 0;
+	}
 
 	for (i = 0; i < 16; i++)
 	{
@@ -689,35 +879,18 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 			continue;
 		}
 
-		if( fullscreen )
-		{
-			SDL_DisplayMode mode;
-
-			switch( testColorBits )
-			{
-				case 16: mode.format = SDL_PIXELFORMAT_RGB565; break;
-				case 24: mode.format = SDL_PIXELFORMAT_RGB24;  break;
-				default: ri.Printf( PRINT_DEVELOPER, "testColorBits is %d, can't fullscreen\n", testColorBits ); continue;
-			}
-
-			mode.w = glConfig.vidWidth;
-			mode.h = glConfig.vidHeight;
-			mode.refresh_rate = glConfig.displayFrequency = ri.Cvar_VariableIntegerValue( "r_displayRefresh" );
-			mode.driverdata = NULL;
-
-			if( SDL_SetWindowDisplayMode( SDL_window, &mode ) < 0 )
-			{
-				ri.Printf( PRINT_DEVELOPER, "SDL_SetWindowDisplayMode failed: %s\n", SDL_GetError( ) );
-				continue;
-			}
-		}
-
 		SDL_SetWindowIcon( SDL_window, icon );
 
 #ifdef USE_OPENGLES
 		SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
 		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 1);
 		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+#endif
+
+#ifdef USE_GLES3
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 #endif
 
 		if (!fixedFunction)
@@ -817,6 +990,31 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 
 		ri.Printf( PRINT_ALL, "Using %d color bits, %d depth, %d stencil display.\n",
 				glConfig.colorBits, glConfig.depthBits, glConfig.stencilBits );
+
+		if( fullscreen )
+		{
+			// exclusive mode when the exact display mode exists,
+			// borderless fullscreen desktop otherwise
+			if( !GLimp_SetFullscreenMode( SDL_window, display, glConfig.vidWidth, glConfig.vidHeight ) )
+			{
+				ri.Printf( PRINT_DEVELOPER, "Falling back to borderless fullscreen desktop mode\n" );
+
+				if( SDL_SetWindowFullscreen( SDL_window, SDL_WINDOW_FULLSCREEN_DESKTOP ) < 0 )
+				{
+					ri.Printf( PRINT_DEVELOPER, "SDL_SetWindowFullscreen failed: %s\n", SDL_GetError() );
+
+					GLimp_ClearProcAddresses();
+					SDL_GL_DeleteContext( SDL_glContext );
+					SDL_glContext = NULL;
+
+					SDL_DestroyWindow( SDL_window );
+					SDL_window = NULL;
+
+					return RSERR_INVALID_FULLSCREEN;
+				}
+			}
+		}
+
 		break;
 	}
 
@@ -828,10 +1026,37 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		return RSERR_INVALID_MODE;
 	}
 
+#ifdef USE_GLES3
+	// Read back the ACTUAL drawable size after window creation / fullscreen
+	// switch (the requested r_mode and the actual drawable routinely
+	// disagree under a compositor) and hand it to the FBO module - the
+	// engine must never learn the window size from glConfig.
+	{
+		int dw = 0, dh = 0, ww = 0, wh = 0;
+
+		SDL_GetWindowSize( SDL_window, &ww, &wh );
+		SDL_GL_GetDrawableSize( SDL_window, &dw, &dh );
+		if ( dw <= 0 || dh <= 0 )
+		{
+			dw = ww; dh = wh;
+		}
+		if ( dw != glConfig.vidWidth || dh != glConfig.vidHeight )
+		{
+			ri.Printf( PRINT_ALL, "GLimp_SetMode: drawable %dx%d differs from requested %dx%d\n",
+				dw, dh, glConfig.vidWidth, glConfig.vidHeight );
+			glConfig.vidWidth = dw;
+			glConfig.vidHeight = dh;
+			glConfig.windowAspect = (float)dw / (float)dh;
+		}
+		gles3_FBO_SetWindowSize( dw, dh );
+	}
+#endif
+
 	GLimp_DetectAvailableModes();
 
 	glstring = (char *) qglGetString (GL_RENDERER);
 	ri.Printf( PRINT_ALL, "GL_RENDERER: %s\n", glstring );
+
 
 	return RSERR_OK;
 }
@@ -849,6 +1074,15 @@ static qboolean GLimp_StartDriverAndSetMode(int mode, qboolean fullscreen, qbool
 	{
 		const char *driverName;
 		SDL_version linked;
+
+		// Default "auto" minimizes exclusive fullscreen on focus loss and restores desktop mode, which yanks the OS cursor to screen center; keep the window up instead
+		SDL_SetHint( SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0" );
+
+#ifdef USE_GLES3
+		// SDL2 on X11 routes ES contexts through GLX by default; Mesa's
+		// ES-over-GLX swap stalls (~1s/frame). Force EGL like SDL3 does.
+		SDL_SetHint( SDL_HINT_VIDEO_X11_FORCE_EGL, "1" );
+#endif
 
 		if (SDL_Init(SDL_INIT_VIDEO) != 0)
 		{
@@ -1124,6 +1358,10 @@ void GLimp_Init( qboolean fixedFunction )
 
 	ri.Sys_GLimpInit( );
 
+	ri.Cvar_Get( "r_availableModes", "", CVAR_ROM );
+	ri.Cvar_Get( "r_maxResolutionWidth", "0", 0 );
+	ri.Cvar_Get( "r_maxResolutionHeight", "0", 0 );
+
 	// Create the window and set up the context
 	if(GLimp_StartDriverAndSetMode(r_mode->integer, r_fullscreen->integer, r_noborder->integer, fixedFunction))
 		goto success;
@@ -1199,10 +1437,9 @@ success:
 	// initialize extensions
 	GLimp_InitExtensions( fixedFunction );
 
-	ri.Cvar_Get( "r_availableModes", "", CVAR_ROM );
-
 	// This depends on SDL_INIT_VIDEO, hence having it here
 	ri.IN_Init( SDL_window );
+
 }
 
 
@@ -1215,8 +1452,42 @@ Responsible for doing a swapbuffers
 */
 void GLimp_EndFrame( void )
 {
-	// don't flip if drawing to front buffer
-	if ( Q_stricmp( r_drawBuffer->string, "GL_FRONT" ) != 0 )
+#ifdef USE_GLES3
+	// window-size self-sync: SDL_GetWindowSize is cached inside SDL2 (no
+	// driver call), so poll it every frame; the potentially expensive
+	// SDL_GL_GetDrawableSize runs only when the size actually changed or
+	// once every 30 frames (some Wayland drivers stall on the query)
+	{
+		static int lastWindowW = 0, lastWindowH = 0;
+		static int syncCountdown = 0;
+		int ww = 0, wh = 0;
+
+		SDL_GetWindowSize( SDL_window, &ww, &wh );
+		if ( ww > 0 && wh > 0 &&
+			 ( ww != lastWindowW || wh != lastWindowH || --syncCountdown <= 0 ) )
+		{
+			int dw = 0, dh = 0;
+
+			SDL_GL_GetDrawableSize( SDL_window, &dw, &dh );
+			if ( dw > 0 && dh > 0 )
+			{
+				gles3_FBO_SetWindowSize( dw, dh );
+			}
+			else
+			{
+				gles3_FBO_SetWindowSize( ww, wh );
+			}
+			lastWindowW = ww;
+			lastWindowH = wh;
+			syncCountdown = 30;
+		}
+	}
+#endif
+
+	// don't flip if drawing to front buffer, and don't present while minimized
+	// (some GL drivers, e.g. NVIDIA, crash in DrvPresentBuffers on a 0-sized/occluded window)
+	if ( Q_stricmp( r_drawBuffer->string, "GL_FRONT" ) != 0 &&
+		 !( SDL_GetWindowFlags( SDL_window ) & SDL_WINDOW_MINIMIZED ) )
 	{
 		SDL_GL_SwapWindow( SDL_window );
 	}

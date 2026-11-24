@@ -40,6 +40,10 @@ If you have questions concerning this license or the applicable additional terms
 #include "qcommon.h"
 #include "../zlib-1.2.11/unzip.h"
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 /*
 =============================================================================
 
@@ -276,6 +280,34 @@ static char fs_gamedir[MAX_OSPATH];         // this will be a single file name w
 static cvar_t      *fs_debug;
 static cvar_t      *fs_homepath;
 
+#ifdef AURORA
+/* AuroraOS sandbox: user-editable config files live in
+   $HOME/.config/<org>/<app>/<gamedir>/; all other data (saves, screenshots,
+   logs) stays in fs_homepath ($HOME/.local/share/<org>/<app>). */
+#ifndef AURORA_ORG
+#define AURORA_ORG "org.example"
+#endif
+#ifndef AURORA_APP
+#define AURORA_APP "mygame"
+#endif
+static char fs_configpath[MAX_OSPATH];
+
+static qboolean FS_IsLocalConfigFile( const char *filename ) {
+	return !strcmp( filename, "autoexec.cfg" ) ||
+		!strcmp( filename, Q3CONFIG_CFG );
+}
+
+static void FS_InitConfigPath( void ) {
+	const char *home = getenv( "HOME" );
+	if ( home && home[0] ) {
+		Com_sprintf( fs_configpath, sizeof( fs_configpath ), "%s%c%s%c%s%c%s",
+			home, PATH_SEP, ".config", PATH_SEP, AURORA_ORG, PATH_SEP, AURORA_APP );
+	} else {
+		fs_configpath[0] = '\0';
+	}
+}
+#endif
+
 #ifdef __APPLE__
 // Also search the .app bundle for .pk3 files
 static  cvar_t          *fs_apppath;
@@ -287,6 +319,7 @@ static	cvar_t		*fs_gogpath;
 #endif
 
 static cvar_t      *fs_basepath;
+static cvar_t      *fs_libpath;
 static cvar_t      *fs_basegame;
 static cvar_t      *fs_gamedirvar;
 static searchpath_t    *fs_searchpaths;
@@ -1056,7 +1089,12 @@ fileHandle_t FS_FOpenFileWrite( const char *filename ) {
 	f = FS_HandleForFile();
 	fsh[f].zipFile = qfalse;
 
-	ospath = FS_BuildOSPath( fs_homepath->string, fs_gamedir, filename );
+#ifdef AURORA
+	if ( fs_configpath[0] && FS_IsLocalConfigFile( filename ) )
+		ospath = FS_BuildOSPath( fs_configpath, fs_gamedir, filename );
+	else
+#endif
+		ospath = FS_BuildOSPath( fs_homepath->string, fs_gamedir, filename );
 
 	if ( fs_debug->integer ) {
 		Com_Printf( "FS_FOpenFileWrite: %s\n", ospath );
@@ -1104,7 +1142,12 @@ fileHandle_t FS_FOpenFileAppend( const char *filename ) {
 	// don't let sound stutter
 //	S_ClearSoundBuffer();
 
-	ospath = FS_BuildOSPath( fs_homepath->string, fs_gamedir, filename );
+#ifdef AURORA
+	if ( fs_configpath[0] && FS_IsLocalConfigFile( filename ) )
+		ospath = FS_BuildOSPath( fs_configpath, fs_gamedir, filename );
+	else
+#endif
+		ospath = FS_BuildOSPath( fs_homepath->string, fs_gamedir, filename );
 
 	if ( fs_debug->integer ) {
 		Com_Printf( "FS_FOpenFileAppend: %s\n", ospath );
@@ -1614,6 +1657,32 @@ long FS_FOpenFileRead(const char *filename, fileHandle_t *file, qboolean uniqueF
 		Com_Error(ERR_FATAL, "Filesystem call made without initialization");
 
 	isLocalConfig = !strcmp(filename, "autoexec.cfg") || !strcmp(filename, Q3CONFIG_CFG);
+
+#ifdef AURORA
+	// user config files live in $HOME/.config/<org>/<app> (outside the search paths)
+	if ( isLocalConfig && fs_configpath[0] ) {
+		char *ospath = FS_BuildOSPath( fs_configpath, fs_gamedir, filename );
+		FILE *filep = Sys_FOpen( ospath, "rb" );
+		if ( filep ) {
+			len = FS_fplength( filep );
+			if ( file == NULL ) {
+				fclose( filep );
+				return len > 0 ? len : 1;
+			}
+			*file = FS_HandleForFile();
+			fsh[*file].handleFiles.unique = uniqueFILE;
+			Q_strncpyz( fsh[*file].name, filename, sizeof( fsh[*file].name ) );
+			fsh[*file].zipFile = qfalse;
+			fsh[*file].handleFiles.file.o = filep;
+			if ( fs_debug->integer ) {
+				Com_Printf( "FS_FOpenFileRead: %s (found in config dir)\n", filename );
+			}
+			return len;
+		}
+		// fall through to the normal search (covers old homepath configs)
+	}
+#endif
+
 	for(search = fs_searchpaths; search; search = search->next)
 	{
 		// autoexec.cfg and wolfconfig.cfg can only be loaded outside of pk3 files.
@@ -3194,6 +3263,13 @@ then loads the zip headers
 ================
 */
 #define MAX_PAKFILES    1024
+#ifndef _WIN32
+static qboolean FS_DirectoryExists( const char *ospath ) {
+	struct stat st;
+	return stat( ospath, &st ) == 0 && S_ISDIR( st.st_mode );
+}
+#endif
+
 void FS_AddGameDirectory( const char *path, const char *dir ) {
 	searchpath_t    *sp;
 	int i;
@@ -3203,10 +3279,35 @@ void FS_AddGameDirectory( const char *path, const char *dir ) {
 	int numfiles;
 	char            **pakfiles;
 	char            *sorted[MAX_PAKFILES];
+#ifndef _WIN32
+	char            altdir[MAX_QPATH];
+	char            altpath[MAX_OSPATH + 1];
+#endif
 
 	// find all pak files in this directory
 	Q_strncpyz(curpath, FS_BuildOSPath(path, dir, ""), sizeof(curpath));
 	curpath[strlen(curpath) - 1] = '\0';	// strip the trailing slash
+
+#ifndef _WIN32
+	// Case-tolerant game directory: the Steam release of RTCW ships "Main"
+	// where the engine expects "main", and Linux filesystems are
+	// case-sensitive. If <path>/<dir> is missing, try the same name with
+	// the first letter's case flipped (main <-> Main) and use that.
+	if ( !FS_DirectoryExists( curpath ) ) {
+		Q_strncpyz( altdir, dir, sizeof( altdir ) );
+		if ( altdir[0] >= 'a' && altdir[0] <= 'z' )
+			altdir[0] = altdir[0] - 'a' + 'A';
+		else if ( altdir[0] >= 'A' && altdir[0] <= 'Z' )
+			altdir[0] = altdir[0] - 'A' + 'a';
+		Q_strncpyz( altpath, FS_BuildOSPath( path, altdir, "" ), sizeof( altpath ) );
+		altpath[strlen(altpath) - 1] = '\0';
+		if ( FS_DirectoryExists( altpath ) ) {
+			Com_DPrintf( "FS_AddGameDirectory: '%s' not found, using '%s'\n", curpath, altpath );
+			Q_strncpyz( curpath, altpath, sizeof( curpath ) );
+			dir = altdir;
+		}
+	}
+#endif
 
 	// this fixes the case where fs_basepath is the same as fs_cdpath
 	// which happens on full installs
@@ -3574,12 +3675,16 @@ static void FS_Startup( const char *gameName )
 
 	fs_debug = Cvar_Get( "fs_debug", "0", 0 );
 	fs_basepath = Cvar_Get ("fs_basepath", Sys_DefaultInstallPath(), CVAR_INIT|CVAR_PROTECTED );
+	fs_libpath = Cvar_Get( "fs_libpath", "", CVAR_INIT|CVAR_PROTECTED );
 	fs_basegame = Cvar_Get( "fs_basegame", "", CVAR_INIT );
 	homePath = Sys_DefaultHomePath();
 	if (!homePath || !homePath[0]) {
 		homePath = fs_basepath->string;
 	}
 	fs_homepath = Cvar_Get ("fs_homepath", homePath, CVAR_INIT|CVAR_PROTECTED );
+#ifdef AURORA
+	FS_InitConfigPath();
+#endif
 	fs_gamedirvar = Cvar_Get( "fs_game", "", CVAR_INIT | CVAR_SYSTEMINFO );
 
 	if (!gameName[0]) {
@@ -3619,6 +3724,12 @@ static void FS_Startup( const char *gameName )
 	if ( fs_basepath->string[0] ) {
 		FS_AddGameDirectory( fs_basepath->string, gameName );
 	}
+
+#ifdef AURORA
+	// The RPM ships mod data under /usr/share/<org>.<app>/ - always add it
+	// so the bundled files are found regardless of fs_basepath
+	FS_AddGameDirectory( "/usr/share/" AURORA_ORG "." AURORA_APP, gameName );
+#endif
 
 #ifdef __APPLE__
 	fs_apppath = Cvar_Get ("fs_apppath", Sys_DefaultAppPath(), CVAR_INIT|CVAR_PROTECTED );

@@ -45,6 +45,18 @@ static SDL_Joystick *stick = NULL;
 static qboolean mouseAvailable = qfalse;
 static qboolean mouseActive = qfalse;
 
+#if defined( AURORA )
+// Orientation -> wl_surface_set_buffer_transform is Wayland/AuroraOS-only.
+// The desktop host build links system SDL2 and never needs this:
+// r_fboRotate alone is the desktop debug path.
+#ifdef USE_LOCAL_HEADERS
+#	include "SDL_syswm.h"
+#else
+#	include <SDL_syswm.h>
+#endif
+#include <wayland-client.h>
+#endif
+
 static cvar_t *in_mouse             = NULL;
 static cvar_t *in_nograb;
 
@@ -58,6 +70,8 @@ static int vidRestartTime = 0;
 static int in_eventTime = 0;
 
 static SDL_Window *SDL_window = NULL;
+
+void IN_GetActualWindowSize( int *width, int *height );
 
 #define CTRL(a) ((a)-'a'+1)
 
@@ -401,11 +415,16 @@ static void IN_DeactivateMouse( qboolean isFullscreen )
 		IN_GobbleMotionEvents( );
 
 		SDL_SetWindowGrab( SDL_window, SDL_FALSE );
-		SDL_SetRelativeMouseMode( SDL_FALSE );
 
-		// Don't warp the mouse unless the cursor is within the window
+		// Don't warp the mouse unless the cursor is within the window; warp before disabling relative mode so the OS cursor doesn't stay parked at screen center
 		if( SDL_GetWindowFlags( SDL_window ) & SDL_WINDOW_MOUSE_FOCUS )
-			SDL_WarpMouseInWindow( SDL_window, cls.glconfig.vidWidth / 2, cls.glconfig.vidHeight / 2 );
+		{
+			int warpW = 0, warpH = 0;
+			IN_GetActualWindowSize( &warpW, &warpH );	// window px, not the FBO size
+			SDL_WarpMouseInWindow( SDL_window, warpW / 2, warpH / 2 );
+		}
+
+		SDL_SetRelativeMouseMode( SDL_FALSE );
 
 		mouseActive = qfalse;
 	}
@@ -993,6 +1012,93 @@ static void IN_JoyMove( void )
 IN_ProcessEvents
 ===============
 */
+static void IN_TransformWindowPoint( float wx, float wy, int *bx, int *by );
+static void IN_TransformWindowDelta( int dwx, int dwy, int *dbx, int *dby );
+
+#if defined( AURORA )
+static qboolean IN_OrientationDetectPanel( void );
+static void IN_OrientationApply( SDL_DisplayOrientation orientation );
+
+// Touch-as-mouse state (stage 4): one finger drives the pointer at a time
+#define IN_TOUCH_TAP_THRESHOLD 16.0f
+
+typedef struct touchMouseState_s
+{
+	qboolean     active;
+	SDL_FingerID fingerId;
+	float        lastX, lastY;      // window px, last processed point
+	float        totalDist;         // window px, accumulated path since down
+	float        remX, remY;        // UI virtual units not yet sent (sub-unit carry)
+} touchMouseState_t;
+
+static touchMouseState_t touchMouse;
+
+static void IN_TouchDeltaToUI( float dwx, float dwy, float *dux, float *duy );
+
+// Display-blanking inhibit via MCE (gameport/docs/mce_display_blanking.md);
+// plain-C module, inert when MCE/system bus is unavailable.
+#include "mce_keepalive.h"
+
+// Gameplay touch overlay (gameport/docs/touch_ui.md) - the client-side half
+#include "sdl_touchui.h"
+
+// The transform handed to the renderer's FBO quad is r_fboRotate itself
+// (rtcw has no hidden flip, so both are the same value by construction);
+// reading the cvar back keeps the input side in step with manual host
+// debugging too.
+int Aurora_TouchUI_GetTransform( void )
+{
+	return Cvar_VariableIntegerValue( "r_fboRotate" );
+}
+
+struct SDL_Window *Aurora_TouchUI_GetWindow( void )
+{
+	return SDL_window;
+}
+
+static qboolean aurora_mceMinimized = qfalse;
+static qboolean aurora_mceUnfocused = qfalse;
+static qboolean aurora_mceBackground = qfalse;
+
+// Prevent blanking only while the app is really in the foreground.
+static void Aurora_Mce_Update( void )
+{
+	mce_keepalive_set_prevent_blanking(
+		!aurora_mceMinimized && !aurora_mceUnfocused && !aurora_mceBackground );
+}
+#endif // AURORA
+
+/*
+===============
+IN_GetActualWindowSize
+
+The ACTUAL drawable size, for everything that maps pixels (input
+transform, mouse warp): SDL_GetWindowSize (cached), with the GL drawable
+size as the HiDPI-authoritative answer when it differs. The engine's
+logical size (cls.glconfig = FBO content size since stage 2) must NEVER
+be used for window-pixel math.
+===============
+*/
+void IN_GetActualWindowSize( int *width, int *height )
+{
+	int w = 0, h = 0, dw = 0, dh = 0;
+
+	if ( SDL_window )
+	{
+		SDL_GetWindowSize( SDL_window, &w, &h );
+		SDL_GL_GetDrawableSize( SDL_window, &dw, &dh );
+	}
+	if ( dw > 0 && dh > 0 )
+	{
+		w = dw;
+		h = dh;
+	}
+	if ( w <= 0 ) w = 1;
+	if ( h <= 0 ) h = 1;
+	if ( width )  *width  = w;
+	if ( height ) *height = h;
+}
+
 static void IN_ProcessEvents( void )
 {
 	SDL_Event e;
@@ -1007,6 +1113,12 @@ static void IN_ProcessEvents( void )
 		switch( e.type )
 		{
 			case SDL_KEYDOWN:
+#ifdef AURORA
+				// a real key means physical input - hide the overlay until
+				// the screen is touched again (Maliit never reaches here as
+				// SDL_KEYDOWN, only via its own IME path)
+				Aurora_TouchUI_NotePhysicalInput();
+#endif
 				if ( e.key.repeat && Key_GetCatcher( ) == 0 )
 					break;
 
@@ -1079,16 +1191,33 @@ static void IN_ProcessEvents( void )
 				break;
 
 			case SDL_MOUSEMOTION:
+#ifdef AURORA
+				// SDL_HINT_TOUCH_MOUSE_EVENTS is off (IN_Init), so any
+				// SDL_MOUSEMOTION here is a real mouse, never a finger
+				Aurora_TouchUI_NotePhysicalInput();
+#endif
 				if( mouseActive )
 				{
+					int dx, dy;
+
 					if( !e.motion.xrel && !e.motion.yrel )
 						break;
-					Com_QueueEvent( in_eventTime, SE_MOUSE, e.motion.xrel, e.motion.yrel, 0, NULL );
+
+					// stage 4: window-space delta -> buffer-space delta
+					// (rotation + scale). Identity at r_fboRotate 0 /
+					// scale 1.0.
+					IN_TransformWindowDelta( e.motion.xrel, e.motion.yrel, &dx, &dy );
+					if( !dx && !dy )
+						break;
+					Com_QueueEvent( in_eventTime, SE_MOUSE, dx, dy, 0, NULL );
 				}
 				break;
 
 			case SDL_MOUSEBUTTONDOWN:
 			case SDL_MOUSEBUTTONUP:
+#ifdef AURORA
+				Aurora_TouchUI_NotePhysicalInput();
+#endif
 				{
 					int b;
 					switch( e.button.button )
@@ -1122,11 +1251,26 @@ static void IN_ProcessEvents( void )
 			case SDL_CONTROLLERDEVICEREMOVED:
 				if (in_joystick->integer)
 					IN_InitJoystick();
+#ifdef AURORA
+				Aurora_TouchUI_NoteJoystickChange();
+#endif
 				break;
 
 			case SDL_QUIT:
 				Cbuf_ExecuteText(EXEC_NOW, "quit Closed window\n");
 				break;
+
+#ifdef AURORA
+			case SDL_APP_WILLENTERBACKGROUND:
+				aurora_mceBackground = qtrue;
+				Aurora_Mce_Update();
+				break;
+
+			case SDL_APP_DIDENTERFOREGROUND:
+				aurora_mceBackground = qfalse;
+				Aurora_Mce_Update();
+				break;
+#endif
 
 			case SDL_WINDOWEVENT:
 				switch( e.window.event )
@@ -1138,16 +1282,30 @@ static void IN_ProcessEvents( void )
 							width = e.window.data1;
 							height = e.window.data2;
 
+#if defined( AURORA )
+							// the compositor owns the window size; the renderer's
+							// FBO module self-syncs from the drawable readback in
+							// GLimp_EndFrame. NEVER touch r_customwidth/r_mode here
+							// (writing them into the archived config was how a
+							// transient portrait size poisoned every later run).
+							break;
+#endif
 							// ignore this event on fullscreen
 							if( cls.glconfig.isFullscreen )
 							{
 								break;
 							}
 
-							// check if size actually changed
-							if( cls.glconfig.vidWidth == width && cls.glconfig.vidHeight == height )
+							// check if size actually changed - against the real
+							// window, not cls.glconfig (which is the FBO content
+							// size when the post pass is active)
 							{
-								break;
+								int actualW = 0, actualH = 0;
+								IN_GetActualWindowSize( &actualW, &actualH );
+								if( actualW == width && actualH == height )
+								{
+									break;
+								}
 							}
 
 							Cvar_SetValue( "r_customwidth", width );
@@ -1161,13 +1319,162 @@ static void IN_ProcessEvents( void )
 						}
 						break;
 
-					case SDL_WINDOWEVENT_MINIMIZED:    Cvar_SetValue( "com_minimized", 1 ); break;
+#if defined( AURORA ) && defined( SDL_WINDOWEVENT_DISPLAY_CHANGED )
+					case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+						// window moved to another display: re-detect the
+						// panel type and re-interpret the orientation
+						orientationPanelIsPortrait = IN_OrientationDetectPanel();
+						{
+							int disp = SDL_GetWindowDisplayIndex( SDL_window );
+							if ( disp >= 0 )
+								IN_OrientationApply( SDL_GetDisplayOrientation( disp ) );
+						}
+						break;
+#endif
+
+					case SDL_WINDOWEVENT_MINIMIZED:
+						Cvar_SetValue( "com_minimized", 1 );
+#ifdef AURORA
+						aurora_mceMinimized = qtrue; Aurora_Mce_Update();
+#endif
+						break;
 					case SDL_WINDOWEVENT_RESTORED:
-					case SDL_WINDOWEVENT_MAXIMIZED:    Cvar_SetValue( "com_minimized", 0 ); break;
-					case SDL_WINDOWEVENT_FOCUS_LOST:   Cvar_SetValue( "com_unfocused", 1 ); break;
-					case SDL_WINDOWEVENT_FOCUS_GAINED: Cvar_SetValue( "com_unfocused", 0 ); break;
+					case SDL_WINDOWEVENT_MAXIMIZED:
+						Cvar_SetValue( "com_minimized", 0 );
+#ifdef AURORA
+						aurora_mceMinimized = qfalse; Aurora_Mce_Update();
+#endif
+						break;
+					case SDL_WINDOWEVENT_FOCUS_LOST:
+						Cvar_SetValue( "com_unfocused", 1 );
+#ifdef AURORA
+						aurora_mceUnfocused = qtrue; Aurora_Mce_Update();
+#endif
+						break;
+					case SDL_WINDOWEVENT_FOCUS_GAINED:
+						Cvar_SetValue( "com_unfocused", 0 );
+#ifdef AURORA
+						aurora_mceUnfocused = qfalse; Aurora_Mce_Update();
+#endif
+						break;
 				}
 				break;
+
+#if defined( AURORA )
+			case SDL_DISPLAYEVENT:
+				if ( e.display.event == SDL_DISPLAYEVENT_ORIENTATION )
+					IN_OrientationApply( (SDL_DisplayOrientation)e.display.data1 );
+				break;
+#endif
+
+#if defined( AURORA )
+			// Touch-as-mouse in the menu/console (stage 4).
+			// SDL_HINT_TOUCH_MOUSE_EVENTS is forced to "0" in IN_Init()
+			// precisely so SDL never ALSO synthesizes SDL_MOUSEMOTION/
+			// BUTTON* out of these same finger events -- this handler is
+			// the only consumer, no double clicks.
+			case SDL_FINGERDOWN:
+			case SDL_FINGERMOTION:
+			case SDL_FINGERUP:
+			{
+				float px, py;
+				int catcher = Key_GetCatcher();
+				qboolean uiFocus, cinematicTap;
+
+				// Touch-as-mouse stands in for a real mouse where the
+				// interface itself has input focus (menu, console).
+				// Gameplay touch is a separate, later task (touch_ui.md).
+				// The intro cinematic is a third, easy-to-miss case: a tap
+				// must produce the K_MOUSE1 press/release that interrupts
+				// it, or the menu behind it is unreachable on touch-only
+				// devices.
+				uiFocus = ( catcher & ( KEYCATCH_UI | KEYCATCH_CONSOLE ) ) ? qtrue : qfalse;
+				cinematicTap = ( !uiFocus && catcher == 0 && clc.state == CA_CINEMATIC ) ? qtrue : qfalse;
+
+				if( !uiFocus && !cinematicTap )
+				{
+					// gameplay: the virtual gamepad overlay (touch_ui.md).
+					// Cinematics (catcher == 0) go there too now - the
+					// overlay owns the SKIP button; the trackpad's own
+					// cinematicTap branch above stays for !AURORA builds.
+#ifdef AURORA
+					Aurora_TouchUI_FingerEvent( &e );
+#endif
+					break;
+				}
+
+				{
+					int winW = 0, winH = 0;
+					IN_GetActualWindowSize( &winW, &winH );
+					px = e.tfinger.x * (float)winW;
+					py = e.tfinger.y * (float)winH;
+				}
+
+				if( e.type == SDL_FINGERDOWN )
+				{
+					if( touchMouse.active )
+						break; // one finger drives the pointer at a time
+
+					touchMouse.active = qtrue;
+					touchMouse.fingerId = e.tfinger.fingerId;
+					touchMouse.lastX = px;
+					touchMouse.lastY = py;
+					touchMouse.totalDist = 0.0f;
+					touchMouse.remX = touchMouse.remY = 0.0f;
+				}
+				else if( touchMouse.active && touchMouse.fingerId == e.tfinger.fingerId )
+				{
+					if( e.type == SDL_FINGERMOTION )
+					{
+						float ddx = px - touchMouse.lastX;
+						float ddy = py - touchMouse.lastY;
+
+						touchMouse.totalDist += sqrtf( ddx * ddx + ddy * ddy );
+						touchMouse.lastX = px;
+						touchMouse.lastY = py;
+
+						// cinematic: tap-vs-drag bookkeeping only, no
+						// cursor/motion forwarded
+						if( !uiFocus )
+							break;
+
+						// trackpad: move by the finger's own delta (never
+						// teleport), converted to the UI's 640x480 units in
+						// float, carrying the sub-unit remainder across
+						// events (jedi/quake3e) - slow drags are not lost
+						// and the cursor no longer steps in whole units
+						{
+							int dux, duy;
+							float fux, fuy;
+
+							IN_TouchDeltaToUI( ddx, ddy, &fux, &fuy );
+							touchMouse.remX += fux;
+							touchMouse.remY += fuy;
+							dux = (int)touchMouse.remX;
+							duy = (int)touchMouse.remY;
+							touchMouse.remX -= (float)dux;
+							touchMouse.remY -= (float)duy;
+							if( dux || duy )
+								Com_QueueEvent( in_eventTime, SE_MOUSE, dux, duy, 0, NULL );
+						}
+					}
+					else // SDL_FINGERUP
+					{
+						// tap (negligible total movement): click where the
+						// cursor already is (uiFocus), or K_MOUSE1 to
+						// interrupt the cinematic (cinematicTap). A real
+						// drag does NOT click on release.
+						if( touchMouse.totalDist < IN_TOUCH_TAP_THRESHOLD )
+						{
+							Com_QueueEvent( in_eventTime, SE_KEY, K_MOUSE1, qtrue, 0, NULL );
+							Com_QueueEvent( in_eventTime, SE_KEY, K_MOUSE1, qfalse, 0, NULL );
+						}
+						touchMouse.active = qfalse;
+					}
+				}
+				break;
+			}
+#endif // AURORA
 
 			default:
 				break;
@@ -1183,6 +1490,11 @@ IN_Frame
 void IN_Frame( void )
 {
 	qboolean loading;
+
+#ifdef AURORA
+	mce_keepalive_pump();	// drives the MCE blanking-pause renewal timer
+	Aurora_TouchUI_Frame();	// ships the current overlay to the renderer
+#endif
 
 	IN_JoyMove( );
 
@@ -1228,6 +1540,464 @@ void IN_Frame( void )
 IN_Init
 ===============
 */
+#if defined( AURORA )
+
+// 1 (default): follow real device orientation, keeping r_fboRotate synced
+// to it on every SDL_DISPLAYEVENT_ORIENTATION. 0: leave r_fboRotate alone
+// (manual debug mode)
+static cvar_t *r_fboRotateAuto;
+
+// Native panel shape (H > W = portrait phone panel; W > H = landscape
+// tablet/monitor/TV). Determined once at startup and re-checked only when
+// the window moves to a different display -- fbo_module.md "Типы дисплеев".
+static qboolean orientationPanelIsPortrait = qtrue;
+
+/*
+===============
+IN_OrientationDetectPanel
+
+Native panel shape from the current display's native (desktop) mode --
+NOT SDL_GetWindowSize()/SDL_GetDisplayUsableBounds(), both of which are
+already transform-corrected by the compositor and would misidentify a
+rotated portrait panel as landscape. Called once at startup and again on
+SDL_WINDOWEVENT_DISPLAY_CHANGED. Never per-frame.
+===============
+*/
+static qboolean IN_OrientationDetectPanel( void )
+{
+	SDL_DisplayMode mode;
+	int display = SDL_window ? SDL_GetWindowDisplayIndex( SDL_window ) : 0;
+
+	if ( display < 0 || SDL_GetCurrentDisplayMode( display, &mode ) != 0 )
+	{
+		Com_Printf( "%s failed: %s\n", __func__, SDL_GetError() );
+		return orientationPanelIsPortrait; // keep previous guess
+	}
+
+	return ( mode.h > mode.w ) ? qtrue : qfalse;
+}
+
+/*
+===============
+IN_OrientationMap
+
+SDL_DisplayOrientation -> wl_output_transform for a landscape game
+(this port), reinterpreted for the panel's native shape. Table from
+fbo_module.md "Маппинг ориентаций под ориентацию игры":
+
+  SDL orientation      | portrait panel | landscape panel
+  ---------------------|----------------|----------------
+  LANDSCAPE            | 90             | 0
+  LANDSCAPE_FLIPPED    | 270            | 180
+  PORTRAIT             | 270            | 180
+  PORTRAIT_FLIPPED     | 90             | 0
+
+Returns -1 for SDL_ORIENTATION_UNKNOWN (caller must ignore, not guess).
+===============
+*/
+static int IN_OrientationMap( SDL_DisplayOrientation orientation, qboolean portraitPanel )
+{
+	switch ( orientation )
+	{
+		case SDL_ORIENTATION_LANDSCAPE:
+			return portraitPanel ? WL_OUTPUT_TRANSFORM_90  : WL_OUTPUT_TRANSFORM_NORMAL;
+		case SDL_ORIENTATION_LANDSCAPE_FLIPPED:
+			return portraitPanel ? WL_OUTPUT_TRANSFORM_270 : WL_OUTPUT_TRANSFORM_180;
+		case SDL_ORIENTATION_PORTRAIT:
+			return portraitPanel ? WL_OUTPUT_TRANSFORM_270 : WL_OUTPUT_TRANSFORM_180;
+		case SDL_ORIENTATION_PORTRAIT_FLIPPED:
+			return portraitPanel ? WL_OUTPUT_TRANSFORM_90  : WL_OUTPUT_TRANSFORM_NORMAL;
+		default:
+			return -1;
+	}
+}
+
+/*
+===============
+IN_OrientationApply
+
+Feeds one real-orientation sample into the FBO module and the
+compositor. Called at startup (primed) and on every
+SDL_DISPLAYEVENT_ORIENTATION -- never per-frame.
+
+r_fboRotate is the cvar the renderer's FBO module reads; the same
+wl_output_transform value goes to wl_surface_set_buffer_transform().
+rtcw's FBO module has no legacy 180 flip, so no quad/cvar offset is
+applied (unlike quake3e's QUAD_ROTATE_OFFSET).
+===============
+*/
+static void IN_OrientationApply( SDL_DisplayOrientation orientation )
+{
+	int transform;
+	SDL_SysWMinfo wmInfo;
+	struct wl_surface *surface;
+
+	transform = IN_OrientationMap( orientation, orientationPanelIsPortrait );
+	if ( transform < WL_OUTPUT_TRANSFORM_NORMAL || transform > WL_OUTPUT_TRANSFORM_270 )
+	{
+		Com_Printf( "%s: SDL_ORIENTATION_UNKNOWN, ignored\n", __func__ );
+		return;
+	}
+
+	Com_Printf( "%s: panel=%s sdlOrientation=%i -> wl_output_transform=%i, r_fboRotate=%i (r_fboRotateAuto=%i)\n",
+		__func__, orientationPanelIsPortrait ? "portrait" : "landscape",
+		(int)orientation, transform, transform, r_fboRotateAuto->integer );
+
+	if ( r_fboRotateAuto->integer )
+	{
+		Cvar_SetValue( "r_fboRotate", transform );
+	}
+
+	if ( !SDL_window )
+		return;
+
+	SDL_VERSION( &wmInfo.version );
+	if ( !SDL_GetWindowWMInfo( SDL_window, &wmInfo ) )
+	{
+		Com_Printf( "%s: SDL_GetWindowWMInfo failed: %s\n", __func__, SDL_GetError() );
+		return;
+	}
+	if ( wmInfo.subsystem != SDL_SYSWM_WAYLAND )
+	{
+		Com_Printf( "%s: not running under Wayland (subsystem %i)\n", __func__, (int)wmInfo.subsystem );
+		return;
+	}
+
+	surface = wmInfo.info.wl.surface;
+	if ( !surface )
+	{
+		Com_Printf( "%s: SDL_GetWindowWMInfo() returned no wl_surface\n", __func__ );
+		return;
+	}
+
+	// transform was range-checked above -- an out-of-enum value here would
+	// be a protocol error (invalid_transform) and an instant disconnect.
+	wl_surface_set_buffer_transform( surface, transform );
+	wl_surface_commit( surface );
+}
+
+/*
+===============
+IN_OrientationInit
+
+Primes panel type and orientation at startup -- called once from
+IN_Init(), after the window exists.
+===============
+*/
+static void IN_OrientationInit( void )
+{
+	int display;
+	SDL_DisplayOrientation orientation;
+
+	r_fboRotateAuto = Cvar_Get( "r_fboRotateAuto", "1", CVAR_ARCHIVE );
+
+	orientationPanelIsPortrait = IN_OrientationDetectPanel();
+
+	display = SDL_window ? SDL_GetWindowDisplayIndex( SDL_window ) : 0;
+	orientation = ( display >= 0 ) ? SDL_GetDisplayOrientation( display ) : SDL_ORIENTATION_UNKNOWN;
+
+	Com_Printf( "IN_OrientationInit: panel=%s startOrientation=%i\n",
+		orientationPanelIsPortrait ? "portrait" : "landscape", (int)orientation );
+
+	IN_OrientationApply( orientation );
+}
+
+#endif // AURORA
+
+/*
+===============================================================================
+Input coordinate transform for rotated/scaled output (stage 4)
+
+SDL delivers touch/mouse coordinates in WINDOW pixel space (top-left origin,
+y down). The FBO module (renderergles3/gles3_post.c, stages 2/3) draws the
+game into an offscreen buffer of its own size and blits it onto the window
+rotated by r_fboRotate and scaled/letterboxed to fit. After that the window
+and buffer axes generally no longer agree -- at 90/270 they are swapped --
+so raw window coordinates no longer point at the buffer pixel the user is
+looking at. This corrects that once, where window coordinates enter the
+engine (SDL_MOUSEMOTION deltas, and SDL_FINGER* under AURORA).
+
+The rotation inverted here is r_fboRotate itself -- the exact value the
+FBO module indexes its rotation_mats[] with (rtcw's FBO module has no
+hidden flip, unlike quake3e's QUAD_ROTATE_OFFSET case).
+
+Buffer size: cls.glconfig.vidWidth/vidHeight -- this is the FBO content
+size (the renderer overwrote glConfig with it), the same number the VMs
+layout against. Window size: SDL_GetWindowSize() -- the window is never
+rotated by the compositor, and a real resize goes through vid_restart
+anyway.
+===============================================================================
+*/
+
+static cvar_t *in_debugTransform;      // CVAR_TEMP: log the first transformed events
+static int     in_debugTransformCount;
+
+// Computes the current rotation and the window<->buffer scale/letterbox it
+// implies, mirroring gles3_fbo_update_letterbox()'s math closely enough to
+// invert it -- reading only cvars/sizes, never renderer-internal state.
+// Called fresh for every transformed coordinate: cheap, and always in step
+// with a live r_fboRotate/r_fboScale change mid-gesture.
+static void IN_GetViewportTransform( int *outRotation, float *outScaleX, float *outScaleY,
+	int *outBiasX, int *outBiasY, int *outMainW, int *outMainH )
+{
+	int windowW = 0, windowH = 0;
+	int mainW, mainH, effW, effH;
+	int rotation;
+	qboolean rotated;
+	int biasX = 0, biasY = 0;
+	float scaleX, scaleY;
+
+	if ( SDL_window )
+		IN_GetActualWindowSize( &windowW, &windowH );
+	if ( windowW <= 0 ) windowW = 1;
+	if ( windowH <= 0 ) windowH = 1;
+
+	rotation = Cvar_VariableIntegerValue( "r_fboRotate" );
+	if ( rotation < 0 ) rotation = 0;
+	if ( rotation > 3 ) rotation = 3;
+
+	mainW = cls.glconfig.vidWidth;
+	mainH = cls.glconfig.vidHeight;
+	if ( mainW <= 0 ) mainW = windowW;
+	if ( mainH <= 0 ) mainH = windowH;
+
+	rotated = ( rotation == 1 || rotation == 3 ) ? qtrue : qfalse;
+	effW = rotated ? mainH : mainW;
+	effH = rotated ? mainW : mainH;
+	if ( effW <= 0 ) effW = 1;
+	if ( effH <= 0 ) effH = 1;
+
+	if ( windowW == effW && windowH == effH )
+	{
+		// exact fit (the common rotation-only case): no letterbox, no
+		// scale -- this is what makes rotation 0 / scale 1.0 an exact
+		// identity transform below
+		scaleX = scaleY = 1.0f;
+	}
+	else
+	{
+		// mirrors gles3_fbo_update_letterbox(): uniform aspect fit, bars
+		// on the mismatched axis
+		float windowAspect  = (float)windowW / (float)windowH;
+		float contentAspect = (float)effW / (float)effH;
+		float scale;
+
+		if ( windowAspect >= contentAspect )
+		{
+			scale = (float)windowH / (float)effH;
+			biasX = (int)( ( windowW - scale * (float)effW ) / 2.0f );
+		}
+		else
+		{
+			scale = (float)windowW / (float)effW;
+			biasY = (int)( ( windowH - scale * (float)effH ) / 2.0f );
+		}
+		scaleX = scaleY = scale;
+	}
+
+	if ( scaleX <= 0.0f ) scaleX = 1.0f;
+	if ( scaleY <= 0.0f ) scaleY = 1.0f;
+
+	*outRotation = rotation;
+	*outScaleX = scaleX;
+	*outScaleY = scaleY;
+	*outBiasX = biasX;
+	*outBiasY = biasY;
+	*outMainW = mainW;
+	*outMainH = mainH;
+}
+
+// Window pixel (wx,wy) -> buffer pixel (bx,by), top-left origin, y down.
+// Derivation: the FBO vertex shader maps buffer texcoord t to on-screen NDC
+// n via n = rotation_mats[r] * (2t-1), UV untouched. With f the window pixel
+// as a 0..1 fraction of the letterboxed viewport (f=0 top/left), n.x=2f.x-1,
+// n.y=1-2f.y; inverting rotation_mats[r] (a pure rotation, inverse is
+// rotation_mats[(4-r)%4]) collapses to the four closed-form cases below.
+// Letterbox bars (point outside the rotated footprint) clamp to the nearest
+// buffer edge rather than being dropped.
+static void IN_TransformWindowPoint( float wx, float wy, int *bx, int *by )
+{
+	int rotation, mainW, mainH, biasX, biasY;
+	float scaleX, scaleY, fx, fy, tx, ty;
+	float vw, vh;
+
+	IN_GetViewportTransform( &rotation, &scaleX, &scaleY, &biasX, &biasY, &mainW, &mainH );
+
+	{
+		int windowW = 0, windowH = 0;
+		if ( SDL_window )
+			IN_GetActualWindowSize( &windowW, &windowH );
+		vw = (float)windowW - 2.0f * (float)biasX;
+		vh = (float)windowH - 2.0f * (float)biasY;
+	}
+	if ( vw <= 0.0f ) vw = 1.0f;
+	if ( vh <= 0.0f ) vh = 1.0f;
+
+	fx = ( wx - (float)biasX ) / vw;
+	fy = ( wy - (float)biasY ) / vh;
+	if ( fx < 0.0f ) fx = 0.0f; else if ( fx > 1.0f ) fx = 1.0f;
+	if ( fy < 0.0f ) fy = 0.0f; else if ( fy > 1.0f ) fy = 1.0f;
+
+	switch ( rotation )
+	{
+		default:
+		case 0: tx = fx;        ty = fy;        break;
+		case 1: tx = 1.0f - fy; ty = fx;        break;
+		case 2: tx = 1.0f - fx; ty = 1.0f - fy; break;
+		case 3: tx = fy;        ty = 1.0f - fx; break;
+	}
+
+	if ( bx )
+	{
+		int v = (int)( tx * (float)mainW );
+		if ( v < 0 ) v = 0; else if ( v >= mainW ) v = mainW - 1;
+		*bx = v;
+	}
+	if ( by )
+	{
+		int v = (int)( ty * (float)mainH );
+		if ( v < 0 ) v = 0; else if ( v >= mainH ) v = mainH - 1;
+		*by = v;
+	}
+
+	if ( in_debugTransform && in_debugTransform->integer && in_debugTransformCount < 16 )
+	{
+		in_debugTransformCount++;
+		Com_Printf( "in_transform point: in (%.1f,%.1f) -> out (%d,%d) rot=%d scale=%.3f bias=%d,%d\n",
+			wx, wy, bx ? *bx : -1, by ? *by : -1, rotation, scaleX, biasX, biasY );
+	}
+}
+
+// Window pixel DELTA (dwx,dwy) -> buffer pixel delta (dbx,dby). Deltas are
+// vectors: letterbox bias is a translation and drops out, leaving rotation
+// and the per-axis scale from IN_GetViewportTransform() -- the linear part
+// of the point transform above.
+static void IN_TransformWindowDelta( int dwx, int dwy, int *dbx, int *dby )
+{
+	int rotation, mainW, mainH, biasX, biasY;
+	float scaleX, scaleY, fdx, fdy;
+
+	IN_GetViewportTransform( &rotation, &scaleX, &scaleY, &biasX, &biasY, &mainW, &mainH );
+
+	fdx = (float)dwx / scaleX;
+	fdy = (float)dwy / scaleY;
+
+	switch ( rotation )
+	{
+		default:
+		case 0: if ( dbx ) *dbx = (int)fdx;         if ( dby ) *dby = (int)fdy;         break;
+		case 1: if ( dbx ) *dbx = (int)( -fdy );    if ( dby ) *dby = (int)fdx;         break;
+		case 2: if ( dbx ) *dbx = (int)( -fdx );    if ( dby ) *dby = (int)( -fdy );    break;
+		case 3: if ( dbx ) *dbx = (int)fdy;         if ( dby ) *dby = (int)( -fdx );    break;
+	}
+
+	if ( in_debugTransform && in_debugTransform->integer && in_debugTransformCount < 16 )
+	{
+		in_debugTransformCount++;
+		Com_Printf( "in_transform delta: in (%d,%d) -> out (%d,%d) rot=%d scale=%.3f\n",
+			dwx, dwy, dbx ? *dbx : 0, dby ? *dby : 0, rotation, scaleX );
+	}
+}
+
+#if defined( AURORA )
+static cvar_t *in_touchSensitivity;    // menu trackpad speed, 1.0 = cursor follows the finger 1:1
+
+// Window pixel DELTA -> UI cursor delta in 640x480 virtual units, in float.
+// The UI adds SE_MOUSE deltas straight to its virtual cursor
+// (ui_main.c _UI_MouseEvent), so buffer pixels must be divided by the UI's
+// own per-axis scale (ui_main.c _UI_Init: ui_fixedAspect -> uniform by the
+// constrained axis, else per-axis stretch) - otherwise the 2400x1080 buffer
+// makes the cursor run 2-4x faster than the finger, anisotropically.
+static void IN_TouchDeltaToUI( float dwx, float dwy, float *dux, float *duy )
+{
+	int rotation, mainW, mainH, biasX, biasY;
+	float scaleX, scaleY, fdx, fdy, bdx, bdy, sx, sy;
+	float w = (float)cls.glconfig.vidWidth;
+	float h = (float)cls.glconfig.vidHeight;
+	float sens = in_touchSensitivity ? in_touchSensitivity->value : 1.0f;
+
+	IN_GetViewportTransform( &rotation, &scaleX, &scaleY, &biasX, &biasY, &mainW, &mainH );
+
+	fdx = dwx / scaleX;
+	fdy = dwy / scaleY;
+
+	switch ( rotation )
+	{
+		default:
+		case 0: bdx =  fdx; bdy =  fdy; break;
+		case 1: bdx = -fdy; bdy =  fdx; break;
+		case 2: bdx = -fdx; bdy = -fdy; break;
+		case 3: bdx =  fdy; bdy = -fdx; break;
+	}
+
+	if ( w < 1.0f ) w = 1.0f;
+	if ( h < 1.0f ) h = 1.0f;
+
+	if ( Cvar_VariableIntegerValue( "ui_fixedAspect" ) )
+	{
+		sx = sy = ( w * 480.0f > h * 640.0f ) ? h / 480.0f : w / 640.0f;
+	}
+	else
+	{
+		sx = w / 640.0f;
+		sy = h / 480.0f;
+	}
+
+	if ( sens <= 0.0f ) sens = 1.0f;
+
+	*dux = bdx / sx * sens;
+	*duy = bdy / sy * sens;
+}
+#endif
+
+// console self-test: "in_testpoint <wx> <wy>" / "in_testdelta <dx> <dy>"
+static void IN_TestPoint_f( void )
+{
+	float wx, wy;
+	int bx, by;
+
+	if ( Cmd_Argc() < 3 )
+	{
+		Com_Printf( "usage: in_testpoint <wx> <wy>\n" );
+		return;
+	}
+	wx = atof( Cmd_Argv( 1 ) );
+	wy = atof( Cmd_Argv( 2 ) );
+	IN_TransformWindowPoint( wx, wy, &bx, &by );
+	Com_Printf( "in_testpoint: window (%.1f,%.1f) -> buffer (%d,%d)\n", wx, wy, bx, by );
+}
+
+#if defined( AURORA )
+// touchui_down/motion/up <x> <y> - synthetic finger, normalized 0..1 window
+static void Aurora_TouchUI_TestFingerCmd( int type )
+{
+	float fx = ( Cmd_Argc() > 1 ) ? atof( Cmd_Argv( 1 ) ) : 0.5f;
+	float fy = ( Cmd_Argc() > 2 ) ? atof( Cmd_Argv( 2 ) ) : 0.5f;
+
+	Aurora_TouchUI_TestFinger( type, fx, fy );
+	Com_Printf( "touchui_test: type=%d at (%.3f,%.3f)\n", type, fx, fy );
+}
+static void Aurora_TouchUI_TestDown_f( void )   { Aurora_TouchUI_TestFingerCmd( SDL_FINGERDOWN ); }
+static void Aurora_TouchUI_TestMotion_f( void ) { Aurora_TouchUI_TestFingerCmd( SDL_FINGERMOTION ); }
+static void Aurora_TouchUI_TestUp_f( void )     { Aurora_TouchUI_TestFingerCmd( SDL_FINGERUP ); }
+#endif
+
+static void IN_TestDelta_f( void )
+{
+	int dx, dy, dbx, dby;
+
+	if ( Cmd_Argc() < 3 )
+	{
+		Com_Printf( "usage: in_testdelta <dx> <dy>\n" );
+		return;
+	}
+	dx = atoi( Cmd_Argv( 1 ) );
+	dy = atoi( Cmd_Argv( 2 ) );
+	IN_TransformWindowDelta( dx, dy, &dbx, &dby );
+	Com_Printf( "in_testdelta: window (%d,%d) -> buffer (%d,%d)\n", dx, dy, dbx, dby );
+}
+
+
 void IN_Init( void *windowData )
 {
 	int appState;
@@ -1243,6 +2013,26 @@ void IN_Init( void *windowData )
 	Com_DPrintf( "\n------- Input Initialization -------\n" );
 
 	in_keyboardDebug = Cvar_Get( "in_keyboardDebug", "0", CVAR_ARCHIVE );
+
+	in_debugTransform = Cvar_Get( "in_debugTransform", "0", CVAR_TEMP );
+	{
+		// IN_Init runs per renderer (GLimp_Init), register once
+		static qboolean testCmdsRegistered = qfalse;
+		if ( !testCmdsRegistered )
+		{
+			testCmdsRegistered = qtrue;
+			Cmd_AddCommand( "in_testpoint", IN_TestPoint_f );
+			Cmd_AddCommand( "in_testdelta", IN_TestDelta_f );
+		}
+	}
+
+#if defined( AURORA )
+	// SDL_FINGER* are handled directly in IN_ProcessEvents(); SDL's own
+	// touch->mouse synthesis must stay off or every tap fires twice
+	SDL_SetHint( SDL_HINT_TOUCH_MOUSE_EVENTS, "0" );
+	Com_Memset( &touchMouse, 0, sizeof( touchMouse ) );
+	in_touchSensitivity = Cvar_Get( "in_touchSensitivity", "1.3", CVAR_ARCHIVE );
+#endif
 
 	// mouse variables
 	in_mouse = Cvar_Get( "in_mouse", "1", CVAR_ARCHIVE );
@@ -1260,7 +2050,35 @@ void IN_Init( void *windowData )
 	Cvar_SetValue( "com_unfocused",	!( appState & SDL_WINDOW_INPUT_FOCUS ) );
 	Cvar_SetValue( "com_minimized", appState & SDL_WINDOW_MINIMIZED );
 
+#ifdef AURORA
+	// Display must not blank while the game is in the foreground.
+	// mce_keepalive_init() logs one line and stays inert when MCE is
+	// absent from the system bus (e.g. on a desktop host).
+	mce_keepalive_init();
+	aurora_mceMinimized  = ( appState & SDL_WINDOW_MINIMIZED ) ? qtrue : qfalse;
+	aurora_mceUnfocused  = ( appState & SDL_WINDOW_INPUT_FOCUS ) ? qfalse : qtrue;
+	aurora_mceBackground = qfalse;
+	Aurora_Mce_Update();
+#endif
+
 	IN_InitJoystick( );
+
+#if defined( AURORA )
+	IN_OrientationInit( );
+	Aurora_TouchUI_Init();
+
+	{
+		static qboolean touchTestCmdsRegistered = qfalse;
+		if ( !touchTestCmdsRegistered )
+		{
+			touchTestCmdsRegistered = qtrue;
+			Cmd_AddCommand( "touchui_down", Aurora_TouchUI_TestDown_f );
+			Cmd_AddCommand( "touchui_motion", Aurora_TouchUI_TestMotion_f );
+			Cmd_AddCommand( "touchui_up", Aurora_TouchUI_TestUp_f );
+		}
+	}
+#endif
+
 	Com_DPrintf( "------------------------------------\n" );
 }
 
@@ -1271,6 +2089,13 @@ IN_Shutdown
 */
 void IN_Shutdown( void )
 {
+#ifdef AURORA
+	Aurora_TouchUI_Shutdown();
+
+	// Cancels the blanking pause and disconnects (IN_Init reconnects).
+	mce_keepalive_shutdown();
+#endif
+
 	SDL_StopTextInput( );
 
 	IN_DeactivateMouse( Cvar_VariableIntegerValue( "r_fullscreen" ) != 0 );

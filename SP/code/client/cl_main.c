@@ -3358,7 +3358,12 @@ void CL_InitRef( void ) {
 	Com_Printf( "----- Initializing Renderer ----\n" );
 
 #ifdef USE_RENDERER_DLOPEN
+#ifdef AURORA
+	// AuroraOS ships only the GLES3 renderer module (no desktop GL)
+	cl_renderer = Cvar_Get("cl_renderer", "gles3", CVAR_ARCHIVE | CVAR_LATCH);
+#else
 	cl_renderer = Cvar_Get("cl_renderer", "opengl1", CVAR_ARCHIVE | CVAR_LATCH);
+#endif
 
 	Com_sprintf(dllName, sizeof(dllName), "renderer_sp_%s_" ARCH_STRING DLL_EXT, cl_renderer->string);
 
@@ -3445,6 +3450,7 @@ void CL_InitRef( void ) {
 	}
 
 	re = *ret;
+
 
 	Com_Printf( "---- Renderer Initialization Complete ----\n" );
 
