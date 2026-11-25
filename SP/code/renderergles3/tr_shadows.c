@@ -115,6 +115,25 @@ void R_RenderShadowEdges( void ) {
 		}
 	}
 
+	// z-fail caps: one cap triangle per source triangle keeps the volume
+	// closed, so the stencil INCR/DECR stays balanced even where the view
+	// frustum clips the volume. Original winding is already outward for
+	// both caps: facing triangles face the light (near cap), non-facing
+	// ones face away from it (far cap, extruded below the light).
+	// worst case is 2*numIndexes (sides) + numIndexes (caps), which
+	// always fits: 3*SHADER_MAX_INDEXES << sizeof( indexes )
+	for ( i = 0 ; i < tess.numIndexes / 3 ; i++ ) {
+		if ( facing[ i ] ) {
+			indexes[idx++] = tess.indexes[ i * 3 + 0 ];
+			indexes[idx++] = tess.indexes[ i * 3 + 1 ];
+			indexes[idx++] = tess.indexes[ i * 3 + 2 ];
+		} else {
+			indexes[idx++] = tess.indexes[ i * 3 + 0 ] + tess.numVertexes;
+			indexes[idx++] = tess.indexes[ i * 3 + 1 ] + tess.numVertexes;
+			indexes[idx++] = tess.indexes[ i * 3 + 2 ] + tess.numVertexes;
+		}
+	}
+
 	// draw through the shader backend: solid color (qglColor above),
 	// white image bound, no texcoords/colors arrays
 	gles3_stage.colors  = NULL;
@@ -208,13 +227,17 @@ void RB_ShadowTessEnd( void ) {
 	qglEnable( GL_STENCIL_TEST );
 	qglStencilFunc( GL_ALWAYS, 1, 255 );
 
-	GL_Cull( CT_BACK_SIDED );
-	qglStencilOp( GL_KEEP, GL_KEEP, GL_INCR );
+	// z-fail (Carmack reverse): count on depth failure, so closed volumes
+	// stay balanced when the camera is inside them or the far plane clips
+	// them. Back faces INCR, front faces DECR; both passes rasterize the
+	// same closed index buffer (silhouette sides + caps).
+	GL_Cull( CT_FRONT_SIDED );
+	qglStencilOp( GL_KEEP, GL_INCR, GL_KEEP );
 
 	R_RenderShadowEdges();
 
-	GL_Cull( CT_FRONT_SIDED );
-	qglStencilOp( GL_KEEP, GL_KEEP, GL_DECR );
+	GL_Cull( CT_BACK_SIDED );
+	qglStencilOp( GL_KEEP, GL_DECR, GL_KEEP );
 
 	R_RenderShadowEdges();
 
@@ -251,13 +274,16 @@ void RB_ShadowFinish( void ) {
 	qglLoadIdentity();
 
 	qglColor3f( 0.6f, 0.6f, 0.6f );
-	GL_State( GLS_DEPTHMASK_TRUE | GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO );
+	// depth test off and no depth writes: the darken quad must not fight
+	// the scene depth (the old z=-10 quad relied on winning the depth test)
+	GL_State( GLS_DEPTHTEST_DISABLE | GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO );
 
 //	qglColor3f( 1, 0, 0 );
-//	GL_State( GLS_DEPTHMASK_TRUE | GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO );
+//	GL_State( GLS_DEPTHTEST_DISABLE | GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO );
 
 	// fullscreen darkening quad through the shader backend
 	{
+		// z is irrelevant with depth testing disabled
 		static const GLfloat vtx[] = {
 		 -100,  100, -10,
 		  100,  100, -10,

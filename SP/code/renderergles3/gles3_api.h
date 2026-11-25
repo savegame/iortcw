@@ -129,10 +129,16 @@ void gles3_FogEnable(qboolean enable);
 
 /**
  * @brief Eye-space clip plane (GL_CLIP_PLANE0 replacement) implemented as
- * a shader discard. The plane is given in the space of the current
- * modelview matrix and converted to eye space, mirroring glClipPlane.
+ * a shader discard, mirroring the fixed-function pair:
+ *  - a non-NULL plane stores the equation in the space of the current
+ *    modelview matrix (glClipPlane) without touching the enable state;
+ *  - enable toggles the discard with the stored equation, which is
+ *    transformed into eye space by the current modelview matrix.
+ * A NULL plane keeps the stored equation, so the glEnable/glDisable
+ * equivalents are gles3_SetClipPlane(NULL, qtrue/qfalse).
  */
 void gles3_SetClipPlane(const float *plane, qboolean enable);
+void gles3_ClipPlaneEquation(const float *plane); ///< store the glClipPlane equation only
 
 //---------------------------------------------------------------------
 // Draw

@@ -398,7 +398,8 @@ typedef double GLclampd;
 //---------------------------------------------------------------------
 // glEnable/glDisable wrappers: most fixed-function enable tokens were
 // removed in ES 2.x and produce GL_INVALID_ENUM at runtime, so only
-// whitelisted caps reach the driver.
+// whitelisted caps reach the driver. GL_CLIP_PLANE0 is intercepted
+// separately and drives the shader-backend clip plane instead.
 //---------------------------------------------------------------------
 
 extern GL_APICALL void GL_APIENTRY rtcw_gles3_real_glEnable(GLenum cap) __asm__("glEnable");
@@ -422,6 +423,11 @@ static inline GLboolean rtcw_gles3_is_valid_enable(GLenum cap)
 
 static inline void rtcw_gles3_glEnable(GLenum cap)
 {
+	if (cap == GL_CLIP_PLANE0)
+	{
+		gles3_SetClipPlane(NULL, qtrue);
+		return;
+	}
 	if (rtcw_gles3_is_valid_enable(cap))
 	{
 		rtcw_gles3_real_glEnable(cap);
@@ -430,6 +436,11 @@ static inline void rtcw_gles3_glEnable(GLenum cap)
 
 static inline void rtcw_gles3_glDisable(GLenum cap)
 {
+	if (cap == GL_CLIP_PLANE0)
+	{
+		gles3_SetClipPlane(NULL, qfalse);
+		return;
+	}
 	if (rtcw_gles3_is_valid_enable(cap))
 	{
 		rtcw_gles3_real_glDisable(cap);
@@ -539,6 +550,9 @@ static inline void rtcw_gles3_AlphaFunc(GLenum func, GLclampf ref)
 
 //---------------------------------------------------------------------
 // Eye-space clip plane, implemented as a shader discard by the backend.
+// Mirrors fixed-function semantics: qglClipPlane only stores the
+// equation, qglEnable/qglDisable(GL_CLIP_PLANE0) turns the discard
+// on/off with the stored plane.
 //---------------------------------------------------------------------
 
 static inline void rtcw_gles3_ClipPlane(GLenum plane, const GLdouble *equation)
@@ -549,7 +563,7 @@ static inline void rtcw_gles3_ClipPlane(GLenum plane, const GLdouble *equation)
 	eq[1] = (float)equation[1];
 	eq[2] = (float)equation[2];
 	eq[3] = (float)equation[3];
-	gles3_SetClipPlane(eq, qtrue);
+	gles3_ClipPlaneEquation(eq);
 }
 
 //---------------------------------------------------------------------

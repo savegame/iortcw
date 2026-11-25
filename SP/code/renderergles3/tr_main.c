@@ -910,8 +910,18 @@ void R_SetupProjectionZ(viewParms_t *dest)
 
 	dest->projectionMatrix[2] = 0;
 	dest->projectionMatrix[6] = 0;
-	dest->projectionMatrix[10] = -( zFar + zNear ) / depth;
-	dest->projectionMatrix[14] = -2 * zFar * zNear / depth;
+
+	if ( r_shadows->integer == 2 ) {
+		// infinite far plane: every finite depth converges to 1.0, so
+		// closed stencil shadow volumes are never clipped by the far
+		// plane and their z-fail INCR/DECR stays balanced. viewParms.zFar
+		// is untouched: sky, fog and culling still use the finite value.
+		dest->projectionMatrix[10] = -1;
+		dest->projectionMatrix[14] = -2 * zNear;
+	} else {
+		dest->projectionMatrix[10] = -( zFar + zNear ) / depth;
+		dest->projectionMatrix[14] = -2 * zFar * zNear / depth;
+	}
 }
 
 

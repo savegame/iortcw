@@ -88,7 +88,8 @@ static float    gles3_fogColor[4];
 
 // eye-space clip plane (GL_CLIP_PLANE0 replacement)
 static qboolean gles3_clipOn;
-static float    gles3_clipPlane[4];
+static float    gles3_clipPlane[4];     // eye-space plane feeding u_ClipPlane
+static float    gles3_clipEquation[4];  // stored glClipPlane equation (modelview space)
 
 // frame statistics
 static int gles3_frameCount;
@@ -438,26 +439,33 @@ static qboolean gles3_matInvertAffine(const float *m, float *out)
 	return qtrue;
 }
 
+void gles3_ClipPlaneEquation(const float *plane)
+{
+	gles3_clipEquation[0] = plane[0];
+	gles3_clipEquation[1] = plane[1];
+	gles3_clipEquation[2] = plane[2];
+	gles3_clipEquation[3] = plane[3];
+}
+
 void gles3_SetClipPlane(const float *plane, qboolean enable)
 {
+	if (plane)
+	{
+		gles3_ClipPlaneEquation(plane);
+	}
+
 	if (!enable)
 	{
 		gles3_clipOn = qfalse;
 		return;
 	}
 
-	// transform the plane into eye space with the inverse-transpose of the
+	// transform the stored equation into eye space with the inverse-transpose of the
 	// current modelview matrix, exactly like glClipPlane does:
 	//   p_eye = (MV^-1)^T * p_object
 	{
 		const gles3_matrix_t *mv = &gles3_stackModelview[ gles3_stackDepthModelview ];
 		float inv[16];
-		float p[4];
-
-		p[0] = plane[0];
-		p[1] = plane[1];
-		p[2] = plane[2];
-		p[3] = plane[3];
 
 		if (!gles3_matInvertAffine(mv->m, inv))
 		{
@@ -467,10 +475,10 @@ void gles3_SetClipPlane(const float *plane, qboolean enable)
 
 		// p_eye[i] = sum_j inv[i*4+j] * p[j]  (inv is column-major,
 		// this is inv^T * p, which equals (MV^-1)^T * p_object)
-		gles3_clipPlane[0] = inv[0] * p[0] + inv[1] * p[1] + inv[2] * p[2] + inv[3] * p[3];
-		gles3_clipPlane[1] = inv[4] * p[0] + inv[5] * p[1] + inv[6] * p[2] + inv[7] * p[3];
-		gles3_clipPlane[2] = inv[8] * p[0] + inv[9] * p[1] + inv[10] * p[2] + inv[11] * p[3];
-		gles3_clipPlane[3] = inv[12] * p[0] + inv[13] * p[1] + inv[14] * p[2] + inv[15] * p[3];
+		gles3_clipPlane[0] = inv[0] * gles3_clipEquation[0] + inv[1] * gles3_clipEquation[1] + inv[2] * gles3_clipEquation[2] + inv[3] * gles3_clipEquation[3];
+		gles3_clipPlane[1] = inv[4] * gles3_clipEquation[0] + inv[5] * gles3_clipEquation[1] + inv[6] * gles3_clipEquation[2] + inv[7] * gles3_clipEquation[3];
+		gles3_clipPlane[2] = inv[8] * gles3_clipEquation[0] + inv[9] * gles3_clipEquation[1] + inv[10] * gles3_clipEquation[2] + inv[11] * gles3_clipEquation[3];
+		gles3_clipPlane[3] = inv[12] * gles3_clipEquation[0] + inv[13] * gles3_clipEquation[1] + inv[14] * gles3_clipEquation[2] + inv[15] * gles3_clipEquation[3];
 	}
 
 	gles3_clipOn  = qtrue;
@@ -1043,6 +1051,7 @@ qboolean gles3_PipelineInit(void)
 
 	gles3_clipOn = qfalse;
 	Com_Memset(gles3_clipPlane, 0, sizeof(gles3_clipPlane));
+	Com_Memset(gles3_clipEquation, 0, sizeof(gles3_clipEquation));
 
 	gles3_MatrixMode(GL_MODELVIEW);
 	gles3_LoadIdentity();
