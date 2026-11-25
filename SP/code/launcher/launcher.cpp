@@ -286,7 +286,7 @@ void MakeDirsP( const std::string &path )
 struct LauncherSettings
 {
 	std::string path;
-	float       r_3d_scale = 1.0f;
+	float       r_3d_scale = 0.5f;
 };
 
 LauncherSettings g_settings;
