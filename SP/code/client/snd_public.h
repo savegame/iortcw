@@ -76,7 +76,7 @@ int S_GetVoiceAmplitude( int entityNum );
 
 void S_ClearSoundBuffer( void );
 
-void SNDDMA_Activate( void );
+void SNDDMA_Activate( qboolean activate );
 
 void S_UpdateBackgroundTrack( void );
 

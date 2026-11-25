@@ -176,6 +176,21 @@ static struct {
 } touchSkip;
 
 // ---------------------------------------------------------------------------
+// in-game menu BACK button - a capsule (SAVE/LOAD's shape) centred exactly
+// on the TB_MENU gameplay button's spot (top-left), shown while the esc-menu
+// is open so a touchscreen can close it. A separate control, not an entry in
+// touchButtons[]: the menu/console branch of sdl_input.c asks for it BEFORE
+// its touchMouse trackpad. Main menu (CA_DISCONNECTED) and the console
+// deliberately get no BACK.
+// ---------------------------------------------------------------------------
+
+static struct {
+	int				held;
+	SDL_FingerID	finger;
+	float			capHalfWMm, capHalfHMm;	// VISUAL mm, capsule half-extents
+} touchMenuBack;
+
+// ---------------------------------------------------------------------------
 // visibility state
 // ---------------------------------------------------------------------------
 
@@ -368,22 +383,30 @@ static void Aurora_TouchUI_Layout( void )
 
 	// Top-left corner: the menu button with the notebook capsule beside it;
 	// SKIP takes the menu button's corner while a cinematic plays.
-	touchButtons[TB_MENU].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_MENU].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_MENU].cx = margin + smallMm * 0.5f;
 	touchButtons[TB_MENU].cy = margin + smallMm * 0.5f;
 
-	// NOTE/SAVE/LOAD capsules (and SKIP's width), one shared height, laid out
-	// left to right after the menu button: NOTE keeps its menu-side slot, SAVE
-	// and LOAD continue the row to its right, the same gapMm between capsules.
+	// NOTE/SAVE/LOAD capsules (and SKIP's and BACK's widths), one shared
+	// height, laid out left to right after the menu button: NOTE keeps its
+	// menu-side slot, SAVE and LOAD continue the row to its right, the same
+	// gapMm between capsules.
 	{
 		const float capHmm = smallMm * 0.7f;
-		float skipWmm, saveWmm, loadWmm, noteWmm;
+		float backWmm, skipWmm, saveWmm, loadWmm, noteWmm;
 
 		skipWmm = Aurora_TouchUI_CapsuleWidthMm( "SKIP", capHmm );
 		touchSkip.capHalfWMm = skipWmm * 0.5f;
 		touchSkip.capHalfHMm = capHmm * 0.5f;
 		touchSkip.cx = margin + skipWmm * 0.5f;
 		touchSkip.cy = margin + capHmm * 0.5f;
+
+		// the in-game menu's BACK capsule: SAVE/LOAD's height and width
+		// formula, centred exactly on the menu button (TB_MENU above) - its
+		// centre, not its circle, is what BACK shares
+		backWmm = Aurora_TouchUI_CapsuleWidthMm( "BACK", capHmm );
+		touchMenuBack.capHalfWMm = backWmm * 0.5f;
+		touchMenuBack.capHalfHMm = capHmm * 0.5f;
 
 		saveWmm = Aurora_TouchUI_CapsuleWidthMm( "SAVE", capHmm );
 		loadWmm = Aurora_TouchUI_CapsuleWidthMm( "LOAD", capHmm );
@@ -418,25 +441,25 @@ static void Aurora_TouchUI_Layout( void )
 	// 10/50/90 degrees in screen coordinates (y down): G right of fire a
 	// touch up, K up-right, reload directly above; G and K are round letter
 	// buttons, every
-	// small round button is drawn at smallMm * 0.4f radius, fire keeps its
+	// small round button is drawn at smallMm * 0.46f radius, fire keeps its
 	// big radius, note/save/load keep their capsule half-extents; the
 	// weapon-step pair is centred on the bottom edge - the left half stays
 	// clear for the floating stick.
-	touchButtons[TB_USE].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_USE].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_USE].cx = right - smallMm * 0.5f;
 	touchButtons[TB_USE].cy = margin + smallMm * 0.5f;
 
 	// sprint (the rays icon) takes the slot one small button left of use
-	touchButtons[TB_SPRINT].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_SPRINT].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_SPRINT].cx = touchButtons[TB_USE].cx - smallMm - gapMm;
 	touchButtons[TB_SPRINT].cy = touchButtons[TB_USE].cy;
 
 	// the lean toggles as a pair centred on the top edge: lean left, lean right
-	touchButtons[TB_LEANL].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_LEANL].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_LEANL].cx = visualWmm * 0.5f - ( smallMm + gapMm ) * 0.5f;
 	touchButtons[TB_LEANL].cy = margin + smallMm * 0.5f;
 
-	touchButtons[TB_LEANR].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_LEANR].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_LEANR].cx = visualWmm * 0.5f + ( smallMm + gapMm ) * 0.5f;
 	touchButtons[TB_LEANR].cy = margin + smallMm * 0.5f;
 
@@ -458,38 +481,38 @@ static void Aurora_TouchUI_Layout( void )
 	touchButtons[TB_FIRE].cy += bigMm * 0.2f;
 
 	// right-edge column: crouch in the corner, jump on top
-	touchButtons[TB_AIM].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_AIM].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_AIM].cx = right - smallMm * 0.5f;
 	touchButtons[TB_AIM].cy = bottom - smallMm * 1.5f - gapMm;
 
-	touchButtons[TB_CROUCH].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_CROUCH].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_CROUCH].cx = right - smallMm * 0.5f;
 	touchButtons[TB_CROUCH].cy = bottom - smallMm * 0.5f;
 
-	touchButtons[TB_JUMP].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_JUMP].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_JUMP].cx = right - smallMm * 0.5f;
 	touchButtons[TB_JUMP].cy = bottom - smallMm * 2.5f - gapMm * 2.0f;
 
 	// grenade/reload/kick on one orbit around fire's FINAL centre - screen
 	// coordinates, y down: G at 10 deg (right of fire, a touch up), K at
 	// 50 deg (up-right), reload at 90 deg (directly above); all three round
-	// at smallMm * 0.4f radius, the G/K letters centred in their circles
+	// at smallMm * 0.46f radius, the G/K letters centred in their circles
 	{
 		const float orbit = bigMm * 0.5f + gapMm + smallMm * 0.5f;
 
-		touchButtons[TB_GREN].radiusMm = smallMm * 0.4f;
+		touchButtons[TB_GREN].radiusMm = smallMm * 0.46f;
 		touchButtons[TB_GREN].capHalfWMm = 0.0f;
 		touchButtons[TB_GREN].capHalfHMm = 0.0f;
 		touchButtons[TB_GREN].cx = touchButtons[TB_FIRE].cx + orbit * 0.984807753f;
 		touchButtons[TB_GREN].cy = touchButtons[TB_FIRE].cy - orbit * 0.173648178f;
 
-		touchButtons[TB_RELOAD].radiusMm = smallMm * 0.4f;
+		touchButtons[TB_RELOAD].radiusMm = smallMm * 0.46f;
 		touchButtons[TB_RELOAD].capHalfWMm = 0.0f;
 		touchButtons[TB_RELOAD].capHalfHMm = 0.0f;
 		touchButtons[TB_RELOAD].cx = touchButtons[TB_FIRE].cx;
 		touchButtons[TB_RELOAD].cy = touchButtons[TB_FIRE].cy - orbit;
 
-		touchButtons[TB_KICK].radiusMm = smallMm * 0.4f;
+		touchButtons[TB_KICK].radiusMm = smallMm * 0.46f;
 		touchButtons[TB_KICK].capHalfWMm = 0.0f;
 		touchButtons[TB_KICK].capHalfHMm = 0.0f;
 		touchButtons[TB_KICK].cx = touchButtons[TB_FIRE].cx + orbit * 0.642787610f;
@@ -497,11 +520,11 @@ static void Aurora_TouchUI_Layout( void )
 	}
 
 	// the weapon-step pair centred on the bottom edge: prev left, next right
-	touchButtons[TB_WEAP_PREV].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_WEAP_PREV].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_WEAP_PREV].cx = visualWmm * 0.5f - ( smallMm + gapMm ) * 0.5f;
 	touchButtons[TB_WEAP_PREV].cy = bottom - smallMm * 0.5f;
 
-	touchButtons[TB_WEAP_NEXT].radiusMm = smallMm * 0.4f;
+	touchButtons[TB_WEAP_NEXT].radiusMm = smallMm * 0.46f;
 	touchButtons[TB_WEAP_NEXT].cx = visualWmm * 0.5f + ( smallMm + gapMm ) * 0.5f;
 	touchButtons[TB_WEAP_NEXT].cy = bottom - smallMm * 0.5f;
 }
@@ -528,6 +551,21 @@ static int Aurora_TouchUI_Enabled( void )
 static int Aurora_TouchUI_InGameplay( void )
 {
 	return clc.state == CA_ACTIVE && !( Key_GetCatcher() & ( KEYCATCH_UI | KEYCATCH_CONSOLE ) );
+}
+
+/*
+=================
+Aurora_TouchUI_InMenuBack
+
+The in-game menu only: CA_ACTIVE with the UI keycatcher (the esc-menu and
+its children - notebook, save/load ...). The console is deliberately left
+out (its text input wants the trackpad) and CA_DISCONNECTED (the main
+menu) gets no BACK button at all - the trackpad owns both.
+=================
+*/
+static int Aurora_TouchUI_InMenuBack( void )
+{
+	return clc.state == CA_ACTIVE && ( Key_GetCatcher() & KEYCATCH_UI );
 }
 
 /*
@@ -1050,6 +1088,92 @@ void Aurora_TouchUI_FingerEvent( const SDL_Event *ev )
 	}
 }
 
+/*
+=================
+Aurora_TouchUI_MenuFingerEvent
+
+Menu/console entry (sdl_input.c calls this BEFORE the touchMouse
+trackpad). Active only in the in-game menu (CA_ACTIVE + KEYCATCH_UI) and
+only while the touch UI is enabled. A FINGERDOWN inside the BACK capsule
+- a SAVE/LOAD-shaped rectangle centred on TB_MENU's spot, in visual mm
+through the same WindowToVisual conversion the gameplay hit-test uses -
+owns the finger and queues K_ESCAPE down/up, exactly what the gameplay
+menu button's press does; the owning finger's FINGERUP is consumed as
+well, so the released tap cannot also become a trackpad K_MOUSE1 click.
+Every other event (missed taps, other fingers, motion, console, main
+menu) returns qfalse and reaches the trackpad untouched.
+=================
+*/
+qboolean Aurora_TouchUI_MenuFingerEvent( const SDL_Event *ev )
+{
+	const SDL_TouchFingerEvent *finger = &ev->tfinger;
+	int windowW, windowH;
+
+	if ( ev->type != SDL_FINGERDOWN && ev->type != SDL_FINGERUP )
+	{
+		return qfalse;
+	}
+
+	if ( !Aurora_TouchUI_InMenuBack() || !Aurora_TouchUI_Enabled() )
+	{
+		return qfalse;
+	}
+
+	Aurora_TouchUI_Layout();
+	windowW = touchLayoutWindowW;
+	windowH = touchLayoutWindowH;
+	if ( windowW <= 0 || windowH <= 0 )
+	{
+		return qfalse;
+	}
+
+	if ( ev->type == SDL_FINGERDOWN )
+	{
+		const touchButton_t *menu = &touchButtons[TB_MENU];
+		float px = finger->x * (float)windowW;
+		float py = finger->y * (float)windowH;
+		float visX, visY, dx, dy;
+
+		if ( touchMenuBack.held )
+		{
+			return qfalse;	// already own a finger - the trackpad may have this one
+		}
+
+		// SDL_TouchFingerEvent's x/y are normalized [0,1] over the WINDOW
+		// (native axes) - the same conversion Aurora_TouchUI_FingerEvent does
+		Aurora_TouchUI_WindowToVisual( px, py, windowW, windowH, &visX, &visY );
+		dx = visX / touchPixelsPerMm - menu->cx;
+		dy = visY / touchPixelsPerMm - menu->cy;
+
+		// capsule hit-test, centred on TB_MENU exactly like the overlay
+		if ( fabsf( dx ) > touchMenuBack.capHalfWMm || fabsf( dy ) > touchMenuBack.capHalfHMm )
+		{
+			return qfalse;
+		}
+
+		touchMenuBack.held = 1;
+		touchMenuBack.finger = finger->fingerId;
+
+		Com_QueueEvent( Sys_Milliseconds(), SE_KEY, K_ESCAPE, qtrue, 0, NULL );
+		Com_QueueEvent( Sys_Milliseconds(), SE_KEY, K_ESCAPE, qfalse, 0, NULL );
+		if ( cl_touchUIDebug && cl_touchUIDebug->integer )
+		{
+			Com_Printf( "touchui: menu BACK -> escape\n" );
+		}
+		return qtrue;
+	}
+
+	// SDL_FINGERUP of the finger that pressed BACK - swallow it, the tap
+	// was already a key press and must not click whatever is under it now
+	if ( touchMenuBack.held && touchMenuBack.finger == finger->fingerId )
+	{
+		touchMenuBack.held = 0;
+		return qtrue;
+	}
+
+	return qfalse;
+}
+
 void Aurora_TouchUI_NotePhysicalInput( void )
 {
 	touchPhysicalOverride = 1;
@@ -1134,6 +1258,13 @@ void Aurora_TouchUI_Frame( void )
 		touchSkip.held = 0;
 	}
 
+	// same for the menu BACK button: its escape tap closes the menu at
+	// once, so the finger's FINGERUP can land outside this mode entirely
+	if ( touchMenuBack.held && !Aurora_TouchUI_InMenuBack() )
+	{
+		touchMenuBack.held = 0;
+	}
+
 	if ( Aurora_TouchUI_CinematicSkippable() && Aurora_TouchUI_Enabled() )
 	{
 		// Skip-only overlay: every other control is released and NOT sent
@@ -1164,6 +1295,49 @@ void Aurora_TouchUI_Frame( void )
 			overlay.buttons[0].halfHeight = touchSkip.capHalfHMm * touchPixelsPerMm;
 			overlay.buttons[0].label = "SKIP";
 			overlay.buttons[0].pressed = touchSkip.held;
+		}
+
+		if ( re.Aurora_SetTouchOverlay )
+		{
+			re.Aurora_SetTouchOverlay( &overlay );
+		}
+		return;
+	}
+
+	if ( Aurora_TouchUI_InMenuBack() && Aurora_TouchUI_Enabled() )
+	{
+		// Menu-back overlay: the gameplay gamepad is released and NOT sent
+		// to the renderer - only the BACK capsule, centred on TB_MENU's
+		// exact spot (the menu/console branch of sdl_input.c hit-tests the
+		// same capsule through Aurora_TouchUI_MenuFingerEvent).
+		for ( i = 0; i < TB_COUNT; i++ )
+		{
+			Aurora_TouchUI_ReleaseButton( &touchButtons[i] );
+		}
+		Aurora_TouchUI_StickStop();
+		touchPad.held = 0;
+
+		Com_Memset( &overlay, 0, sizeof( overlay ) );
+		overlay.windowWidth = windowW;
+		overlay.windowHeight = windowH;
+		overlay.pixelsPerMm = touchPixelsPerMm;
+		overlay.alpha = cl_touchUIAlpha->value;
+		overlay.transform = Aurora_TouchUI_GetTransform();
+
+		overlay.numButtons = 1;
+		{
+			const touchButton_t *menu = &touchButtons[TB_MENU];
+			float wx, wy;
+
+			Aurora_TouchUI_VisualToWindow( menu->cx * touchPixelsPerMm, menu->cy * touchPixelsPerMm, windowW, windowH, &wx, &wy );
+
+			overlay.buttons[0].x = wx;
+			overlay.buttons[0].y = wy;
+			overlay.buttons[0].radius = 0.0f;	// capsule: half-extents, not a circle
+			overlay.buttons[0].halfWidth = touchMenuBack.capHalfWMm * touchPixelsPerMm;
+			overlay.buttons[0].halfHeight = touchMenuBack.capHalfHMm * touchPixelsPerMm;
+			overlay.buttons[0].label = "BACK";
+			overlay.buttons[0].pressed = touchMenuBack.held;
 		}
 
 		if ( re.Aurora_SetTouchOverlay )
@@ -1290,6 +1464,7 @@ void Aurora_TouchUI_Init( void )
 	Com_Memset( &touchStick, 0, sizeof( touchStick ) );
 	Com_Memset( &touchPad, 0, sizeof( touchPad ) );
 	Com_Memset( &touchSkip, 0, sizeof( touchSkip ) );
+	Com_Memset( &touchMenuBack, 0, sizeof( touchMenuBack ) );
 	touchLayoutWindowW = touchLayoutWindowH = 0;
 
 	// a gamepad may already be connected at launch - IN_Init calls this
@@ -1308,6 +1483,7 @@ void Aurora_TouchUI_Shutdown( void )
 	Aurora_TouchUI_StickStop();
 	touchPad.held = 0;
 	touchSkip.held = 0;
+	touchMenuBack.held = 0;
 
 	if ( re.Aurora_SetTouchOverlay )
 	{
@@ -1321,6 +1497,7 @@ void Aurora_TouchUI_Init( void ) {}
 void Aurora_TouchUI_Shutdown( void ) {}
 void Aurora_TouchUI_Frame( void ) {}
 void Aurora_TouchUI_FingerEvent( const SDL_Event *ev ) {}
+qboolean Aurora_TouchUI_MenuFingerEvent( const SDL_Event *ev ) { return qfalse; }
 void Aurora_TouchUI_NotePhysicalInput( void ) {}
 void Aurora_TouchUI_NoteJoystickChange( void ) {}
 void Aurora_TouchUI_TestFinger( int type, float fx, float fy ) {}

@@ -1264,11 +1264,13 @@ static void IN_ProcessEvents( void )
 			case SDL_APP_WILLENTERBACKGROUND:
 				aurora_mceBackground = qtrue;
 				Aurora_Mce_Update();
+				SNDDMA_Activate( qfalse );
 				break;
 
 			case SDL_APP_DIDENTERFOREGROUND:
 				aurora_mceBackground = qfalse;
 				Aurora_Mce_Update();
+				SNDDMA_Activate( qtrue );
 				break;
 #endif
 
@@ -1334,6 +1336,7 @@ static void IN_ProcessEvents( void )
 
 					case SDL_WINDOWEVENT_MINIMIZED:
 						Cvar_SetValue( "com_minimized", 1 );
+						SNDDMA_Activate( qfalse );
 #ifdef AURORA
 						aurora_mceMinimized = qtrue; Aurora_Mce_Update();
 #endif
@@ -1341,6 +1344,7 @@ static void IN_ProcessEvents( void )
 					case SDL_WINDOWEVENT_RESTORED:
 					case SDL_WINDOWEVENT_MAXIMIZED:
 						Cvar_SetValue( "com_minimized", 0 );
+						SNDDMA_Activate( qtrue );
 #ifdef AURORA
 						aurora_mceMinimized = qfalse; Aurora_Mce_Update();
 #endif
@@ -1409,6 +1413,14 @@ static void IN_ProcessEvents( void )
 					px = e.tfinger.x * (float)winW;
 					py = e.tfinger.y * (float)winH;
 				}
+
+				// The in-game menu's BACK button (touch UI) gets the first
+				// claim: a hit queues K_ESCAPE (closing the menu) and the
+				// finger's FINGERUP is swallowed with it, so the tap can
+				// never ALSO click the trackpad below. Not this control's
+				// event -> qfalse, the trackpad path is untouched.
+				if( Aurora_TouchUI_MenuFingerEvent( &e ) )
+					break;
 
 				if( e.type == SDL_FINGERDOWN )
 				{

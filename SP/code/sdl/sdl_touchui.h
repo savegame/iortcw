@@ -45,6 +45,16 @@ void Aurora_TouchUI_Frame( void );
 // which stays on the stage-4 trackpad path.
 void Aurora_TouchUI_FingerEvent( const union SDL_Event *ev );
 
+// SDL_FINGERDOWN/UP, in-game menu only (CA_ACTIVE + KEYCATCH_UI - the
+// menu/console branch of IN_ProcessEvents calls this BEFORE its touchMouse
+// trackpad). qtrue: consumed - a FINGERDOWN inside the BACK capsule (a
+// SAVE/LOAD-shaped capsule centred on the TB_MENU gameplay spot, top-left)
+// queued K_ESCAPE down/up, closing the menu; the owning finger's FINGERUP
+// is swallowed too, so the tap can never also surface as a trackpad
+// K_MOUSE1 click. qfalse: not this control's event, the trackpad handling
+// continues untouched.
+qboolean Aurora_TouchUI_MenuFingerEvent( const union SDL_Event *ev );
+
 // A genuine physical mouse/keyboard event was just processed - hide the
 // overlay until the screen is touched again.
 void Aurora_TouchUI_NotePhysicalInput( void );

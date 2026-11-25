@@ -2339,6 +2339,12 @@ void Com_Init( char *commandLine ) {
 	Cmd_SetCommandCompletionFunc( "writeconfig", Cmd_CompleteCfgName );
 	Cmd_AddCommand("game_restart", Com_GameRestart_f);
 
+#ifdef AURORA
+	// Hor+ widescreen rendering must stay on; register read-only before any
+	// config exec so wolfconfig.cfg/autoexec.cfg cannot turn it off
+	Cvar_Get( "cg_fixedAspect", "1", CVAR_ROM );
+#endif
+
 	Com_ExecuteCfg();
 
 	// override anything from the config files with command line args

@@ -3658,6 +3658,11 @@ void CL_Init( void ) {
 	// register our variables
 	//
 	cl_noprint = Cvar_Get( "cl_noprint", "0", 0 );
+#ifdef AURORA
+	// idempotent re-arm: Com_GameRestart's Cvar_Restart unsets VM-tagged cvars,
+	// after which config exec can recreate this as a user cvar with value 0
+	Cvar_Get( "cg_fixedAspect", "1", CVAR_ROM );
+#endif
 #ifdef UPDATE_SERVER_NAME
 	cl_motd = Cvar_Get( "cl_motd", "1", 0 );
 #endif

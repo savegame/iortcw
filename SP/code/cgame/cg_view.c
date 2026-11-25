@@ -1072,10 +1072,11 @@ static int CG_CalcViewValues( void ) {
 			if ( cg_fixedAspect.integer ) {
 				// Based on LordHavoc's code for Darkplaces
 				// http://www.quakeworld.nu/forum/topic/53/what-does-your-qw-look-like/page/30
+				// use the full screen aspect so letterbox bars don't widen the fov
 				const float baseAspect = 0.75f; // 3/4
-				const float aspect = (float)cg.refdef.width/(float)cg.refdef.height;
+				const float aspect = (float)cgs.glconfig.vidWidth/(float)cgs.glconfig.vidHeight;
 				const float desiredFov = fov;
-		
+
 				fov = atan2( tan( desiredFov*M_PI / 360.0f ) * baseAspect*aspect, 1 )*360.0f / M_PI;
 			}
 

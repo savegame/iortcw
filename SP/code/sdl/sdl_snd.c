@@ -47,12 +47,22 @@ static int dmasize = 0;
 
 static SDL_AudioDeviceID sdlPlaybackDevice;
 
+// Desired playback state, flipped by SNDDMA_Activate on app/window events.
+// Kept even while the device is closed (before SNDDMA_Init or across
+// snd_restart); SNDDMA_Init applies it when the device next opens and
+// SNDDMA_Shutdown leaves it alone.
+static qboolean sdlPlaybackActive = qtrue;
+
 #if defined USE_VOIP && SDL_VERSION_ATLEAST( 2, 0, 5 )
 #define USE_SDL_AUDIO_CAPTURE
 
 static SDL_AudioDeviceID sdlCaptureDevice;
 static cvar_t *s_sdlCapture;
 static float sdlMasterGain = 1.0f;
+// Set when SNDDMA_Activate pauses a capture stream that was actually
+// playing, so the resume path restarts only what it stopped (and never
+// wakes a capture the game stopped itself, see SNDDMA_StopCapture).
+static qboolean sdlCaptureWasPlaying = qfalse;
 #endif
 
 
@@ -311,7 +321,17 @@ qboolean SNDDMA_Init(void)
 #endif
 
 	Com_Printf("Starting SDL audio callback...\n");
-	SDL_PauseAudioDevice(sdlPlaybackDevice, 0);  // start callback.
+	if ( sdlPlaybackActive )
+	{
+		SDL_PauseAudioDevice(sdlPlaybackDevice, 0);  // start callback.
+	}
+	else
+	{
+		// a minimize/background event arrived before the device existed
+		// (or before snd_restart re-opened it): keep it paused.
+		Com_DPrintf( "SDL audio: opened while deactivated, staying paused\n" );
+		SDL_PauseAudioDevice(sdlPlaybackDevice, 1);
+	}
 	// don't unpause the capture device; we'll do that in StartCapture.
 
 	Com_Printf("SDL audio initialized.\n");
@@ -352,6 +372,7 @@ void SNDDMA_Shutdown(void)
 		Com_Printf("SDL audio capture device closed.\n");
 		sdlCaptureDevice = 0;
 	}
+	sdlCaptureWasPlaying = qfalse;
 #endif
 
 	SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -360,6 +381,55 @@ void SNDDMA_Shutdown(void)
 	dmapos = dmasize = 0;
 	snd_inited = qfalse;
 	Com_Printf("SDL audio shut down.\n");
+}
+
+/*
+===============
+SNDDMA_Activate
+
+Pause/resume audio on app/window state changes (background, minimize).
+Idempotent: repeated calls with the same value are no-ops, so a resume
+event never unpauses audio that this call did not pause. While the
+playback device is closed the desired state is only recorded and applied
+by the next SNDDMA_Init (covers events before init and snd_restart).
+===============
+*/
+void SNDDMA_Activate( qboolean activate )
+{
+	if ( activate == sdlPlaybackActive )
+		return;  // no state change
+
+	sdlPlaybackActive = activate;
+
+	if ( sdlPlaybackDevice == 0 )
+		return;  // device closed: desired state applied by next SNDDMA_Init
+
+	if ( activate )
+	{
+#ifdef USE_SDL_AUDIO_CAPTURE
+		if ( sdlCaptureDevice && sdlCaptureWasPlaying )
+		{
+			sdlCaptureWasPlaying = qfalse;
+			SDL_PauseAudioDevice( sdlCaptureDevice, 0 );
+		}
+#endif
+		Com_DPrintf( "SDL audio: paused -> playing\n" );
+		S_ClearSoundBuffer();  // drop stale buffer contents, don't replay them
+		SDL_PauseAudioDevice( sdlPlaybackDevice, 0 );
+	}
+	else
+	{
+		Com_DPrintf( "SDL audio: playing -> paused\n" );
+		SDL_PauseAudioDevice( sdlPlaybackDevice, 1 );
+#ifdef USE_SDL_AUDIO_CAPTURE
+		sdlCaptureWasPlaying = qfalse;
+		if ( sdlCaptureDevice && !SDL_IsAudioDevicePaused( sdlCaptureDevice ) )
+		{
+			sdlCaptureWasPlaying = qtrue;
+			SDL_PauseAudioDevice( sdlCaptureDevice, 1 );
+		}
+#endif
+	}
 }
 
 /*
@@ -391,8 +461,16 @@ void SNDDMA_StartCapture(void)
 #ifdef USE_SDL_AUDIO_CAPTURE
 	if (sdlCaptureDevice)
 	{
+		if ( !sdlPlaybackActive )
+		{
+			// app is in background/minimized: keep the stream paused and
+			// remember the intent so SNDDMA_Activate(qtrue) starts it.
+			sdlCaptureWasPlaying = qtrue;
+			return;
+		}
 		SDL_ClearQueuedAudio(sdlCaptureDevice);
 		SDL_PauseAudioDevice(sdlCaptureDevice, 0);
+		sdlCaptureWasPlaying = qfalse;
 	}
 #endif
 }
@@ -428,6 +506,7 @@ void SNDDMA_StopCapture(void)
 	if (sdlCaptureDevice)
 	{
 		SDL_PauseAudioDevice(sdlCaptureDevice, 1);
+		sdlCaptureWasPlaying = qfalse;  // never auto-resume a stopped capture
 	}
 #endif
 }
